@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.qcow2
+*.img
+*.apk
+.musedroid/
+.venv/
+.DS_Store
+Thumbs.db

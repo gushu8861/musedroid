@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MuseDroid — 超轻量 Linux 双模安卓手机</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app" class="layout">
+    <!-- Left / Center: Smartphone Stage -->
+    <main class="phone-stage">
+      <div class="stage-topbar">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <strong>MuseDroid</strong>
+          <span class="tag" id="ws-badge">连接中...</span>
+        </div>
+        <div class="stage-actions">
+          <button class="pill-btn" id="btn-mode-virtual" data-mode="virtual">轻量虚拟手机</button>
+          <button class="pill-btn" id="btn-mode-android" data-mode="android">真安卓引擎 (.apk)</button>
+          <button class="icon-btn" id="btn-toggle-deck" title="展开/收起控制面板">面板</button>
+        </div>
+      </div>
+
+      <div class="phone-shell">
+        <div class="phone-bezel">
+          <div class="phone-camera"></div>
+
+          <!-- Android Status Bar -->
+          <header class="status-bar">
+            <span id="sb-time">12:00</span>
+            <span class="sb-mode-chip" id="sb-mode">VIRTUAL · 24MB</span>
+            <div class="sb-right">
+              <span id="sb-wifi">Wi-Fi</span>
+              <span id="sb-battery">98%</span>
+            </div>
+          </header>
+
+          <!-- Main Viewport -->
+          <section class="phone-screen" id="phone-screen" data-wallpaper="aurora-night">
+            <!-- Virtual Android OS Layer -->
+            <div id="virtual-layer" class="screen-layer"></div>
+
+            <!-- Real Android Canvas Stream Layer -->
+            <div id="android-layer" class="screen-layer hidden">
+              <div class="android-canvas-wrap">
+                <canvas id="android-canvas" width="360" height="640" tabindex="0"></canvas>
+                <div id="android-overlay" class="android-overlay">
+                  <div class="overlay-card">
+                    <div class="overlay-icon">A</div>
+                    <h3 id="overlay-title">真安卓微缩引擎待命中</h3>
+                    <p id="overlay-desc">按需唤醒以运行原生 .apk；闲置后自动冻结至 0% CPU。</p>
+                    <div class="overlay-meta" id="overlay-meta"></div>
+                    <div class="overlay-btns">
+                      <button class="primary-btn" id="btn-overlay-start">唤醒真安卓</button>
+                      <button class="ghost-btn" id="btn-overlay-back">返回虚拟桌面</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="android-quickbar">
+                <button class="mini-btn" id="btn-adb-text" title="发送文字到真安卓">输入文字</button>
+                <button class="mini-btn" id="btn-engine-freeze-mini" title="冻结休眠释放CPU">冻结</button>
+                <button class="mini-btn" id="btn-engine-shot" title="打开实时PNG截图">截屏</button>
+              </div>
+            </div>
+
+            <!-- Toast Banner -->
+            <div id="phone-toast" class="phone-toast hidden"></div>
+          </section>
+
+          <!-- Android Bottom Navigation Bar -->
+          <nav class="nav-bar" aria-label="Android 导航栏">
+            <button class="nav-btn" id="nav-back" title="返回">◁</button>
+            <button class="nav-btn" id="nav-home" title="主屏幕">○</button>
+            <button class="nav-btn" id="nav-switch" title="切换模式/最近任务">▢</button>
+          </nav>
+        </div>
+      </div>
+    </main>
+
+    <!-- Right: Collapsible Resource & Engine Control Deck -->
+    <aside class="control-deck" id="control-deck">
+      <div class="deck-section">
+        <div class="section-head">
+          <h2>极简资源监控</h2>
+          <button class="mini-btn" id="btn-refresh-probe">刷新探测</button>
+        </div>
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <span class="metric-label">总运行内存 (RSS)</span>
+            <strong class="metric-val" id="m-total-rss">-- MB</strong>
+            <span class="metric-sub" id="m-rss-break">守护 -- · 安卓 --</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">磁盘实际占用</span>
+            <strong class="metric-val" id="m-disk-total">-- MB</strong>
+            <span class="metric-sub" id="m-disk-break">镜像 -- · 数据 --</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">真安卓引擎</span>
+            <strong class="metric-val" id="m-engine-state">STOPPED</strong>
+            <span class="metric-sub" id="m-engine-idle">未唤醒 (0% CPU)</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">推荐后端</span>
+            <strong class="metric-val" id="m-backend">--</strong>
+            <span class="metric-sub" id="m-env-tag">探测中</span>
+          </div>
+        </div>
+        <div class="probe-chips" id="probe-chips"></div>
+        <div class="probe-notes" id="probe-notes"></div>
+      </div>
+
+      <div class="deck-section">
+        <div class="section-head">
+          <h2>真安卓微缩引擎控制</h2>
+          <select id="select-profile" class="compact-select" title="压缩档位">
+            <option value="ultra_micro">极致微缩 (512MB)</option>
+            <option value="compact">紧凑省流 (768MB)</option>
+            <option value="balanced">均衡兼容 (1.25GB)</option>
+          </select>
+        </div>
+        <div class="btn-grid">
+          <button class="primary-btn" id="btn-eng-start">启动引擎</button>
+          <button class="warn-btn" id="btn-eng-freeze">冻结休眠</button>
+          <button class="success-btn" id="btn-eng-wake">秒级唤醒</button>
+          <button class="danger-btn" id="btn-eng-stop">彻底停止</button>
+        </div>
+        <div class="btn-row">
+          <button class="ghost-btn" id="btn-compact-all">一键压缩释放空间</button>
+          <button class="ghost-btn" id="btn-adb-tune">ADB 内存压榨调优</button>
+        </div>
+        <details class="advanced-box">
+          <summary>高级连接（远程 ADB / 外部 VNC / APK 推送）</summary>
+          <div class="adv-content">
+            <div class="inline-form">
+              <input id="input-remote-adb" placeholder="远程 ADB (如 192.168.1.8:5555)" />
+              <button class="mini-btn" id="btn-save-adb">保存并连接</button>
+            </div>
+            <div class="inline-form">
+              <input id="input-vnc-port" placeholder="本地 VNC 端口 (默认 5901)" value="5901" />
+              <button class="mini-btn" id="btn-attach-vnc">直连 VNC</button>
+            </div>
+            <div class="inline-form">
+              <input type="file" id="input-apk-file" accept=".apk" />
+              <button class="mini-btn" id="btn-upload-apk">上传 APK</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="deck-section">
+        <div class="section-head">
+          <h2>Muse 动态与操控日志</h2>
+          <span class="hint">CLI / HTTP 实时同步</span>
+        </div>
+        <div class="activity-list" id="activity-list"></div>
+      </div>
+    </aside>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
