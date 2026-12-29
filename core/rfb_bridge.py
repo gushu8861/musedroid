@@ -1,7 +1,8 @@
-"""Pure-Python RFB (VNC) client, dirty-rect streamer, and zero-dep PNG encoder."""
+"""Pure-Python RFB (VNC) client with select-safe framing, 32px dirty-tile diffing & PNG encoder."""
 
 from __future__ import annotations
 
+import select
 import socket
 import struct
 import threading
@@ -35,13 +36,13 @@ def encode_rgbx_to_png(width: int, height: int, rgbx: bytes | bytearray) -> byte
     rgb_mv = memoryview(rgb)
     for y in range(height):
         dst_start = y * (row_stride + 1)
-        raw[dst_start] = 0  # Filter type 0 (None)
+        raw[dst_start] = 0
         src_start = y * row_stride
         raw[dst_start + 1 : dst_start + 1 + row_stride] = rgb_mv[
             src_start : src_start + row_stride
         ]
 
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)  # 8-bit RGB
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     idat = zlib.compress(bytes(raw), level=3)
     return (
         b"\x89PNG\r\n\x1a\n"
@@ -61,7 +62,6 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(chunks)
 
 
-# Common X11 KeySyms used by QEMU/VNC Android guests
 KEYSYM_MAP = {
     "Backspace": 0xFF08,
     "Tab": 0xFF09,
@@ -76,8 +76,8 @@ KEYSYM_MAP = {
     "PageDown": 0xFF56,
     "End": 0xFF57,
     "Delete": 0xFFFF,
-    "F1": 0xFFBE,  # Menu
-    "F2": 0xFFBF,  # Recents / Switch
+    "F1": 0xFFBE,
+    "F2": 0xFFBF,
     "F3": 0xFFC0,
     "F4": 0xFFC1,
     "Shift": 0xFFE1,
@@ -101,12 +101,13 @@ FrameRectCallback = Callable[[int, int, int, int, int, int, bytes], None]
 
 
 class RFBClient:
-    """Zero-dependency RFB 3.8 client for streaming QEMU/VNC Android framebuffers."""
+    """Zero-dependency RFB 3.8 client with select-safe reads, band diffing & auto-reconnect."""
 
     ENCODING_RAW = 0
     ENCODING_COPYRECT = 1
     ENCODING_ZLIB = 6
     ENCODING_DESKTOP_SIZE = -223
+    BAND_HEIGHT = 32
 
     def __init__(self, host: str = "127.0.0.1", port: int = 5901, fps: int = 8) -> None:
         self.host = host
@@ -130,7 +131,12 @@ class RFBClient:
         self._listeners: List[FrameRectCallback] = []
         self._listeners_lock = threading.Lock()
         self._paused = False
-        self._idle_throttle = False  # Slow polling when 0 browser viewers connected
+        self._idle_throttle = False
+        self._force_full_update = True
+        self._has_viewers_fn: Optional[Callable[[], bool]] = None
+
+    def set_viewers_check(self, fn: Callable[[], bool]) -> None:
+        self._has_viewers_fn = fn
 
     def add_listener(self, cb: FrameRectCallback) -> None:
         with self._listeners_lock:
@@ -154,7 +160,6 @@ class RFBClient:
         sock.settimeout(timeout)
 
         try:
-            # 1. ProtocolVersion handshake
             server_ver = _recv_exact(sock, 12)
             if not server_ver.startswith(b"RFB "):
                 raise RuntimeError(f"Invalid RFB banner: {server_ver!r}")
@@ -169,7 +174,6 @@ class RFBClient:
                 sock.sendall(b"RFB 003.003\n")
                 proto_minor = 3
 
-            # 2. Security negotiation (None auth for localhost QEMU)
             if proto_minor >= 7:
                 num_types = _recv_exact(sock, 1)[0]
                 if num_types == 0:
@@ -189,29 +193,22 @@ class RFBClient:
                 if sec_type != 1:
                     raise RuntimeError(f"RFB 3.3 requires unsupported auth type: {sec_type}")
 
-            # 3. ClientInit (shared=1)
-            sock.sendall(b"\x01")
+            sock.sendall(b"\x01")  # ClientInit shared=1
 
-            # 4. ServerInit
             init_hdr = _recv_exact(sock, 24)
             fb_w, fb_h = struct.unpack(">HH", init_hdr[:4])
             name_len = struct.unpack(">I", init_hdr[20:24])[0]
             name_bytes = _recv_exact(sock, min(name_len, 4096)) if name_len > 0 else b""
 
-            # 5. SetPixelFormat: 32bpp, depth 24, little-endian, true-color, RGBX (R=0,G=8,B=16)
             pixfmt = struct.pack(
                 ">BBBBHHHBBBBBB",
-                32,
-                24,
-                0,
-                1,
+                32, 24, 0, 1,
                 255, 255, 255,
                 0, 8, 16,
                 0, 0, 0,
             )
             sock.sendall(b"\x00\x00\x00\x00" + pixfmt)
 
-            # 6. SetEncodings: Zlib, CopyRect, Raw, DesktopSize
             encodings = [
                 self.ENCODING_ZLIB,
                 self.ENCODING_COPYRECT,
@@ -235,10 +232,12 @@ class RFBClient:
             self.desktop_name = name_bytes.decode("utf-8", errors="replace")
             self._framebuffer = bytearray(fb_w * fb_h * 4)
         self._zlib_decomp = zlib.decompressobj()
-        sock.settimeout(1.5)
+        # Generous in-message timeout (15s); boundary waiting uses select() so stream NEVER desyncs!
+        sock.settimeout(15.0)
         self._sock = sock
         self.connected = True
         self._paused = False
+        self._force_full_update = True
         self.last_error = ""
 
     def start_loop(self) -> None:
@@ -309,6 +308,21 @@ class RFBClient:
             self.last_error = str(exc)
             return False
 
+    def send_cut_text(self, text: str) -> bool:
+        """Send RFB ClientCutText (clipboard sync, msg type 6, Latin-1 per RFB spec)."""
+        if not self.connected or not self._sock:
+            return False
+        payload = text.encode("latin-1", errors="ignore")
+        msg = struct.pack(">B3sI", 6, b"\x00\x00\x00", len(payload)) + payload
+        try:
+            with self._send_lock:
+                if self._sock:
+                    self._sock.sendall(msg)
+            return True
+        except OSError as exc:
+            self.last_error = str(exc)
+            return False
+
     def tap(self, x: int, y: int, hold_sec: float = 0.05) -> bool:
         ok = self.send_pointer(x, y, 1)
         if not ok:
@@ -345,24 +359,33 @@ class RFBClient:
             return encode_rgbx_to_png(self.width, self.height, self._framebuffer)
 
     def _run_loop(self, sock: Optional[socket.socket]) -> None:
-        incremental = False
         while not self._stop_event.is_set() and self.connected and self._sock is sock and sock is not None:
             if self._paused:
                 self._stop_event.wait(0.25)
                 continue
             try:
-                self.request_update(incremental=incremental, sock=sock)
-                incremental = True
-                # Drain server messages until we receive a FramebufferUpdate (type 0)
+                inc = not self._force_full_update
+                self._force_full_update = False
+                self.request_update(incremental=inc, sock=sock)
+
+                # Wait ONLY on message boundaries using select() so mid-message timeouts NEVER desync stream!
+                wait_deadline = time.time() + 10.0
+                got_fbu = False
                 while not self._stop_event.is_set() and self._sock is sock:
+                    if time.time() > wait_deadline:
+                        break
+                    rlist, _, _ = select.select([sock], [], [], 0.25)
+                    if not rlist:
+                        continue
                     msg_type = self._read_one_message(sock)
                     if msg_type == 0:
+                        got_fbu = True
                         break
-                # Save CPU when 0 browser viewers are attached (still keep 1fps fresh for CLI screenshots)
-                interval = 1.0 if self._idle_throttle else max(0.02, 1.0 / self.fps)
+
+                interval = 1.5 if self._idle_throttle else max(0.02, 1.0 / self.fps)
+                if not got_fbu:
+                    interval = min(interval, 0.5)
                 self._stop_event.wait(interval)
-            except socket.timeout:
-                continue
             except Exception as exc:
                 if self._sock is sock:
                     self.last_error = str(exc)
@@ -383,19 +406,19 @@ class RFBClient:
                             self.width = rw
                             self.height = rh
                             self._framebuffer = bytearray(rw * rh * 4)
+                        # CRITICAL: force full non-incremental refresh after resolution switch!
+                        self._force_full_update = True
                     continue
                 elif enc == self.ENCODING_RAW:
                     raw = _recv_exact(sock, rw * rh * 4)
                     if rw > 0 and rh > 0:
-                        self._blit_rect(rx, ry, rw, rh, raw)
-                        dirty_rects.append((rx, ry, rw, rh, raw))
+                        dirty_rects.extend(self._blit_and_diff(rx, ry, rw, rh, raw))
                 elif enc == self.ENCODING_ZLIB:
                     zlen = struct.unpack(">I", _recv_exact(sock, 4))[0]
                     zdata = _recv_exact(sock, zlen)
                     raw = self._zlib_decomp.decompress(zdata)
                     if rw > 0 and rh > 0:
-                        self._blit_rect(rx, ry, rw, rh, raw)
-                        dirty_rects.append((rx, ry, rw, rh, raw))
+                        dirty_rects.extend(self._blit_and_diff(rx, ry, rw, rh, raw))
                 elif enc == self.ENCODING_COPYRECT:
                     sx, sy = struct.unpack(">HH", _recv_exact(sock, 4))
                     if rw > 0 and rh > 0:
@@ -422,15 +445,40 @@ class RFBClient:
             raise RuntimeError(f"Unknown RFB server message type: {msg_type}")
         return msg_type
 
-    def _blit_rect(self, rx: int, ry: int, rw: int, rh: int, raw: bytes) -> None:
+    def _blit_and_diff(
+        self, rx: int, ry: int, rw: int, rh: int, raw: bytes
+    ) -> List[Tuple[int, int, int, int, bytes]]:
+        """Blit rect into framebuffer and emit only changed 32px bands for full-width updates."""
         with self._fb_lock:
             fb_stride = self.width * 4
             rect_stride = rw * 4
             if rx == 0 and rw == self.width and ry + rh <= self.height and len(raw) >= rh * fb_stride:
-                start = ry * fb_stride
-                end = start + rh * fb_stride
-                self._framebuffer[start:end] = raw[: rh * fb_stride]
-                return
+                changed: List[Tuple[int, int, int, int, bytes]] = []
+                raw_mv = memoryview(raw)
+                fb_mv = memoryview(self._framebuffer)
+                # On the very first frame (frame_seq == 0), send full rect once so all black pixels paint
+                if self.frame_seq == 0:
+                    start = ry * fb_stride
+                    end = start + rh * fb_stride
+                    self._framebuffer[start:end] = raw[: rh * fb_stride]
+                    return [(rx, ry, rw, rh, raw[: rh * fb_stride])]
+
+                band_h = self.BAND_HEIGHT
+                row = 0
+                while row < rh:
+                    bh = min(band_h, rh - row)
+                    fb_start = (ry + row) * fb_stride
+                    fb_end = fb_start + bh * fb_stride
+                    r_start = row * fb_stride
+                    r_end = r_start + bh * fb_stride
+                    if fb_mv[fb_start:fb_end] != raw_mv[r_start:r_end]:
+                        band_bytes = raw[r_start:r_end]
+                        self._framebuffer[fb_start:fb_end] = band_bytes
+                        changed.append((0, ry + row, rw, bh, band_bytes))
+                    row += bh
+                return changed
+
+            # Sub-rectangle direct blit
             mv = memoryview(raw)
             for row in range(rh):
                 dst_y = ry + row
@@ -443,6 +491,7 @@ class RFBClient:
                     self._framebuffer[dst_off : dst_off + copy_bytes] = mv[
                         src_off : src_off + copy_bytes
                     ]
+            return [(rx, ry, rw, rh, raw)]
 
     def _copy_rect(self, sx: int, sy: int, dx: int, dy: int, rw: int, rh: int) -> bytes:
         with self._fb_lock:
@@ -459,12 +508,15 @@ class RFBClient:
                     extracted[dst_off : dst_off + copy_bytes] = self._framebuffer[
                         src_off : src_off + copy_bytes
                     ]
-            self._blit_rect(dx, dy, rw, rh, bytes(extracted))
+            self._blit_and_diff(dx, dy, rw, rh, bytes(extracted))
             return bytes(extracted)
 
     def _notify_listeners(
         self, rects: List[Tuple[int, int, int, int, bytes]]
     ) -> None:
+        # Skip expensive zlib.compress() completely when 0 browser viewers are connected!
+        if self._has_viewers_fn and not self._has_viewers_fn():
+            return
         with self._listeners_lock:
             listeners = list(self._listeners)
         if not listeners:

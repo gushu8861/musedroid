@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""MuseDroid CLI & Daemon: Ultra-Lightweight Hybrid Linux Android Phone for Meta Muse."""
+"""MuseDroid CLI, Daemon & MCP Server: Ultra-Lightweight Hybrid Linux Android Phone for Meta Muse."""
 
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 import signal
@@ -16,6 +15,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import quote, urlparse
 
 ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
@@ -23,9 +23,20 @@ if str(ROOT_DIR) not in sys.path:
 
 from core import __version__
 from core.config import PROFILES, MuseDroidConfig
+from core.mcp_server import run_stdio_mcp
 from core.phone_os import PhoneController
 from core.probe import probe_host
 from core.server import MuseDroidHTTPServer
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _open_url(req: urllib.request.Request, timeout: float = 30.0) -> Any:
+    """Bypass HTTP_PROXY/Sentinel for localhost calls so Meta Muse CLI never breaks!"""
+    host = (urlparse(req.full_url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return _NO_PROXY_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 def _api_call(
@@ -35,16 +46,20 @@ def _api_call(
     payload: Optional[Dict[str, Any]] = None,
     raw: bool = False,
     timeout: float = 30.0,
+    binary_body: Optional[bytes] = None,
 ) -> Any:
     url = base_url.rstrip("/") + path
     data = None
-    headers = {}
-    if payload is not None:
+    headers: Dict[str, str] = {}
+    if binary_body is not None:
+        data = binary_body
+        headers["Content-Type"] = "application/octet-stream"
+    elif payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_url(req, timeout=timeout) as resp:
             body = resp.read()
             if raw:
                 return body
@@ -70,7 +85,27 @@ def _print(obj: Any, as_json: bool = False) -> None:
 
 
 def _spawn_daemon(args: argparse.Namespace, cfg: MuseDroidConfig) -> int:
-    """Launch MuseDroid cleanly in background (safe for Meta Muse ephemeral shells)."""
+    """Launch MuseDroid cleanly in background (idempotent & safe for Meta Muse ephemeral shells)."""
+    probe_host_ip = "127.0.0.1" if cfg.host in ("0.0.0.0", "::", "") else cfg.host
+    target_url = f"http://{probe_host_ip}:{cfg.port}"
+
+    # Idempotency check: if already healthy on this port, do NOT spawn a colliding duplicate!
+    existing = _api_call(target_url, "/api/health", timeout=1.0)
+    if isinstance(existing, dict) and existing.get("ok"):
+        pid_file = cfg.runtime_dir / "musedroid.pid"
+        pid = int(pid_file.read_text().strip()) if pid_file.exists() and pid_file.read_text().strip().isdigit() else None
+        _print(
+            {
+                "ok": True,
+                "already_running": True,
+                "pid": pid,
+                "url": target_url,
+                "home_dir": str(cfg.home_dir),
+            },
+            as_json=True,
+        )
+        return 0
+
     log_path = cfg.runtime_dir / "daemon.log"
     cmd = [sys.executable, str(Path(__file__).resolve()), "--home", str(cfg.home_dir), "serve"]
     if args.host:
@@ -85,6 +120,8 @@ def _spawn_daemon(args: argparse.Namespace, cfg: MuseDroidConfig) -> int:
         cmd.extend(["--remote-adb", args.remote_adb])
     if args.base_image:
         cmd.extend(["--base-image", args.base_image])
+    if getattr(args, "iso", None):
+        cmd.extend(["--iso", args.iso])
     if getattr(args, "demo", False):
         cmd.append("--demo")
 
@@ -105,14 +142,13 @@ def _spawn_daemon(args: argparse.Namespace, cfg: MuseDroidConfig) -> int:
         popen_kwargs["stderr"] = subprocess.STDOUT
         proc = subprocess.Popen(cmd, **popen_kwargs)
 
-    target_url = f"http://{cfg.host}:{cfg.port}"
     deadline = time.time() + 8.0
     healthy = False
     while time.time() < deadline:
         if proc.poll() is not None:
             break
         res = _api_call(target_url, "/api/health", timeout=1.0)
-        if isinstance(res, dict) and res.get("ok"):
+        if isinstance(res, dict) and res.get("ok") and proc.poll() is None:
             healthy = True
             break
         time.sleep(0.2)
@@ -152,6 +188,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cfg.remote_adb_target = args.remote_adb
     if args.base_image:
         cfg.base_image_path = args.base_image
+    if getattr(args, "iso", None):
+        cfg.iso_path = args.iso
     cfg.save()
 
     if getattr(args, "daemon", False):
@@ -167,7 +205,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
     pid_file = cfg.runtime_dir / "musedroid.pid"
     pid_file.write_text(str(os.getpid()), encoding="utf-8")
 
-    # CRITICAL: run server.shutdown_clean() on a helper thread so SIGINT/SIGTERM never deadlocks serve_forever()!
     shutting_down = threading.Event()
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -210,8 +247,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_stop(args: argparse.Namespace) -> int:
     cfg = MuseDroidConfig.load(args.home)
-    base = args.url
-    res = _api_call(base, "/api/shutdown", "POST", {}, timeout=3.0)
+    res = _api_call(args.url, "/api/shutdown", "POST", {}, timeout=3.0)
     if isinstance(res, dict) and res.get("ok"):
         _print(res, as_json=True)
         return 0
@@ -238,7 +274,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog="musedroid",
-        description="MuseDroid: Ultra-Lightweight Hybrid Linux Android Phone & Micro-Emulator",
+        description="MuseDroid: Ultra-Lightweight Hybrid Linux Android Phone, Micro-Emulator & MCP Server",
     )
     p.add_argument("--url", default=os.environ.get("MUSEDROID_URL", "http://127.0.0.1:8765"))
     p.add_argument("--home", default=None, help="MuseDroid data directory (default ~/.musedroid)")
@@ -246,7 +282,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = p.add_subparsers(dest="command", required=True)
 
-    # serve & stop & logs
     sp = sub.add_parser("serve", parents=[common], help="Start MuseDroid web/API/engine server")
     sp.add_argument("--host", default=None)
     sp.add_argument("--port", type=int, default=None)
@@ -254,18 +289,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--backend", default=None)
     sp.add_argument("--remote-adb", default=None)
     sp.add_argument("--base-image", default=None)
+    sp.add_argument("--iso", default=None, help="Attach Android-x86 ISO for installation")
     sp.add_argument("--daemon", action="store_true", help="Detach and run in background (recommended for Muse)")
     sp.add_argument("--demo", action="store_true", help="Auto-start interactive Demo Android RFB screen")
 
     sub.add_parser("stop", parents=[common], help="Gracefully stop running MuseDroid daemon")
     sub.add_parser("logs", parents=[common], help="Show QEMU / daemon recent logs")
+    sub.add_parser("mcp", parents=[common], help="Run zero-dependency JSON-RPC 2.0 MCP server on stdio")
 
-    # probe & status & brief
     sub.add_parser("probe", parents=[common], help="Probe Linux host virtualization & container capabilities")
     sub.add_parser("status", parents=[common], help="Show live phone, engine, memory & disk telemetry")
     sub.add_parser("brief", parents=[common], help="Ultra-compact low-token summary for Meta Muse AI")
 
-    # mode & open
     mp = sub.add_parser("mode", parents=[common], help="Switch phone mode (virtual | android)")
     mp.add_argument("target", choices=["virtual", "android"])
 
@@ -274,7 +309,9 @@ def build_parser() -> argparse.ArgumentParser:
     op.add_argument("--target-url", dest="target_url", default=None)
     op.add_argument("--title", default=None)
 
-    # notes
+    rp = sub.add_parser("reader", parents=[common], help="Fetch a public webpage in clean Mobile Reader Mode")
+    rp.add_argument("target_url")
+
     np = sub.add_parser("note", parents=[common], help="Manage phone notes")
     nsub = np.add_subparsers(dest="note_cmd", required=True)
     nsub.add_parser("list", parents=[common])
@@ -285,7 +322,6 @@ def build_parser() -> argparse.ArgumentParser:
     nd = nsub.add_parser("delete", parents=[common])
     nd.add_argument("id", type=int)
 
-    # messages
     msgp = sub.add_parser("msg", parents=[common], help="Send or list phone messages / Muse diary")
     msub = msgp.add_subparsers(dest="msg_cmd", required=True)
     msub.add_parser("list", parents=[common])
@@ -293,7 +329,6 @@ def build_parser() -> argparse.ArgumentParser:
     ms.add_argument("body")
     ms.add_argument("--sender", default="Muse")
 
-    # engine lifecycle
     ep = sub.add_parser("engine", parents=[common], help="Control Real Android micro-emulator engine")
     esub = ep.add_subparsers(dest="eng_cmd", required=True)
     es = esub.add_parser("start", parents=[common])
@@ -307,10 +342,15 @@ def build_parser() -> argparse.ArgumentParser:
     ea.add_argument("--host", default="127.0.0.1")
     ea.add_argument("--port", type=int, default=5901)
 
-    # touch / input / screenshot
-    tp = sub.add_parser("tap", parents=[common], help="Tap coordinates on Real Android screen")
-    tp.add_argument("x", type=int)
-    tp.add_argument("y", type=int)
+    uip = sub.add_parser("ui", parents=[common], help="Dump compact Accessibility UI tree (@e1..@eN)")
+    uip.add_argument("--all", dest="include_all", action="store_true")
+
+    tp = sub.add_parser("tap", parents=[common], help="Tap by coordinates (x y) OR semantic --text / --ref / --id")
+    tp.add_argument("x", nargs="?", type=int, default=None)
+    tp.add_argument("y", nargs="?", type=int, default=None)
+    tp.add_argument("--text", default=None)
+    tp.add_argument("--ref", default=None)
+    tp.add_argument("--id", dest="res_id", default=None)
 
     sw = sub.add_parser("swipe", parents=[common], help="Swipe on Real Android screen")
     sw.add_argument("x1", type=int)
@@ -328,13 +368,18 @@ def build_parser() -> argparse.ArgumentParser:
     sc = sub.add_parser("screenshot", parents=[common], help="Save live Real Android PNG screenshot")
     sc.add_argument("output", help="Output PNG file path")
 
-    # apk
-    ap = sub.add_parser("apk", parents=[common], help="Install an .apk file into MuseDroid")
+    ap = sub.add_parser("apk", parents=[common], help="Install an .apk file into MuseDroid (streamed upload)")
     asub = ap.add_subparsers(dest="apk_cmd", required=True)
     ai = asub.add_parser("install", parents=[common])
     ai.add_argument("path")
 
-    # compact
+    pu = sub.add_parser("push", parents=[common], help="Push local file to Android /sdcard/Download/")
+    pu.add_argument("local_path")
+
+    pl = sub.add_parser("pull", parents=[common], help="Pull file from Android /sdcard/ to local disk")
+    pl.add_argument("remote_path")
+    pl.add_argument("local_path")
+
     sub.add_parser("compact", parents=[common], help="Compact SQLite DB & zstd-recompress offline qcow2 image")
 
     return p
@@ -356,6 +401,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     base = args.url
+    if args.command == "mcp":
+        return run_stdio_mcp(lambda path, method, payload, raw: _api_call(base, path, method, payload, raw))
+
     if args.command == "logs":
         res = _api_call(base, "/api/engine/logs")
         _print(res, as_json=True)
@@ -365,6 +413,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = _api_call(base, "/api/muse/brief")
         _print(res, as_json=True)
         return 0 if res.get("ok", True) is not False else 1
+
+    if args.command == "reader":
+        res = _api_call(base, f"/api/browser/reader?url={quote(args.target_url, safe='')}")
+        _print(res, as_json=True)
+        return 0 if res.get("ok") else 1
 
     if args.command == "status":
         res = _api_call(base, "/api/state")
@@ -412,7 +465,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             res = _api_call(base, f"/api/notes/{args.id}", "DELETE")
         _print(res, as_json=True)
-        return 0
+        return 0 if res.get("ok", True) is not False else 1
 
     if args.command == "msg":
         if args.msg_cmd == "list":
@@ -425,7 +478,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 {"sender": args.sender, "body": args.body, "actor": "muse"},
             )
         _print(res, as_json=True)
-        return 0
+        return 0 if res.get("ok", True) is not False else 1
 
     if args.command == "engine":
         if args.eng_cmd == "status":
@@ -439,8 +492,25 @@ def main(argv: Optional[list[str]] = None) -> int:
         _print(res, as_json=True)
         return 0 if res.get("ok", True) is not False else 1
 
+    if args.command == "ui":
+        qs = "?all=1" if args.include_all else ""
+        res = _api_call(base, f"/api/engine/ui{qs}")
+        _print(res, as_json=True)
+        return 0 if res.get("ok") else 1
+
     if args.command == "tap":
-        res = _api_call(base, "/api/engine/tap", "POST", {"x": args.x, "y": args.y})
+        if args.text or args.ref or args.res_id:
+            res = _api_call(
+                base,
+                "/api/engine/find-tap",
+                "POST",
+                {"text": args.text, "ref": args.ref, "id": args.res_id},
+            )
+        elif args.x is not None and args.y is not None:
+            res = _api_call(base, "/api/engine/tap", "POST", {"x": args.x, "y": args.y})
+        else:
+            _print({"ok": False, "error": "Provide either `x y` or `--text` / `--ref` / `--id`"}, as_json=True)
+            return 1
         _print(res, as_json=True)
         return 0 if res.get("ok") else 1
 
@@ -479,15 +549,38 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not fpath.exists():
             _print({"ok": False, "error": f"APK file not found: {fpath}"}, as_json=True)
             return 1
-        b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
         res = _api_call(
             base,
-            "/api/apps/apk",
+            f"/api/apps/apk?filename={quote(fpath.name)}&actor=muse",
             "POST",
-            {"filename": fpath.name, "content_b64": b64, "actor": "muse"},
+            binary_body=fpath.read_bytes(),
         )
         _print(res, as_json=True)
         return 0 if res.get("ok") else 1
+
+    if args.command == "push":
+        fpath = Path(args.local_path).expanduser()
+        if not fpath.exists():
+            _print({"ok": False, "error": f"File not found: {fpath}"}, as_json=True)
+            return 1
+        res = _api_call(
+            base,
+            f"/api/engine/push?filename={quote(fpath.name)}",
+            "POST",
+            binary_body=fpath.read_bytes(),
+        )
+        _print(res, as_json=True)
+        return 0 if res.get("ok") else 1
+
+    if args.command == "pull":
+        data = _api_call(base, f"/api/engine/pull?path={quote(args.remote_path, safe='/')}", raw=True)
+        if isinstance(data, bytes):
+            out = Path(args.local_path)
+            out.write_bytes(data)
+            _print({"ok": True, "path": str(out.resolve()), "bytes": len(data)}, as_json=True)
+            return 0
+        _print(data, as_json=True)
+        return 1
 
     if args.command == "compact":
         res = _api_call(base, "/api/storage/compact", "POST", {"actor": "muse"})

@@ -87,9 +87,13 @@ def main() -> int:
                         break
                     obj = json.loads(line.decode("utf-8"))
                     cmd = obj.get("execute", "")
+                    req_id = obj.get("id")
                     if cmd != "qmp_capabilities":
                         _record(cmd)
-                    f.write(b'{"return":{}}\n')
+                    reply = {"return": {"actual": 320 * 1024 * 1024} if cmd == "query-balloon" else {}}
+                    if req_id is not None:
+                        reply["id"] = req_id
+                    f.write((json.dumps(reply) + "\n").encode("utf-8"))
                     if cmd == "quit":
                         stop_evt.set()
                         break

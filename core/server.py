@@ -1,30 +1,50 @@
-"""Zero-dependency Threaded HTTP + RFC 6455 WebSocket Server for MuseDroid."""
+"""Zero-dependency Hardened HTTP + Non-Blocking RFC 6455 WebSocket + MCP Server for MuseDroid."""
 
 from __future__ import annotations
 
 import base64
+import collections
 import hashlib
 import json
 import mimetypes
+import select
 import socket
 import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Optional, Set, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .phone_os import PhoneController
+from .mcp_server import handle_mcp_request
+from .phone_os import PhoneController, _safe_filename
+from .reader import fetch_reader_view
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
-MAX_WS_FRAME_BYTES = 4 * 1024 * 1024  # 4MB safety cap for low-RAM containers
-STREAM_CHUNK_BYTES = 64 * 1024        # 64KB chunked media streaming (prevents RAM spikes!)
+MAX_WS_FRAME_BYTES = 4 * 1024 * 1024
+STREAM_CHUNK_BYTES = 64 * 1024
+MAX_UPLOAD_BYTES = 128 * 1024 * 1024  # 128MB cap for streamed binary APK/media
+
+# Strict safe inline MIME allowlist for /media/* (blocks Stored XSS via .svg/.html/.js!)
+SAFE_MEDIA_MIMES = {
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "video/mp4",
+    "video/webm",
+    "video/ogg",
+    "audio/mpeg",
+    "audio/ogg",
+    "audio/wav",
+    "audio/webm",
+    "audio/mp4",
+}
 
 
 def ws_encode_frame(payload: bytes, opcode: int = 1) -> bytes:
-    """Encode a server->client RFC 6455 WebSocket frame (unmasked)."""
     first_byte = 0x80 | (opcode & 0x0F)
     length = len(payload)
     if length < 126:
@@ -51,8 +71,11 @@ def _unmask(data: bytes, mask_key: bytes) -> bytes:
     return bytes(out)
 
 
-def ws_recv_frame(sock: socket.socket) -> Optional[Tuple[int, bytes]]:
-    """Read one complete RFC 6455 message (handling fragmented frames) from socket."""
+def ws_recv_frame(
+    sock: socket.socket,
+    on_control: Optional[Callable[[int, bytes], None]] = None,
+) -> Optional[Tuple[int, bytes]]:
+    """Read one complete RFC 6455 message, handling fragmented frames & interleaved control frames."""
     def _exact(n: int) -> bytes:
         buf = bytearray()
         while len(buf) < n:
@@ -87,7 +110,7 @@ def ws_recv_frame(sock: socket.socket) -> Optional[Tuple[int, bytes]]:
                 return None
 
         if length > MAX_WS_FRAME_BYTES or (len(assembled) + length) > MAX_WS_FRAME_BYTES:
-            return (0x8, b"")  # Close on oversized frame
+            return (0x8, b"")
 
         try:
             mask_key = _exact(4) if masked else b""
@@ -97,8 +120,13 @@ def ws_recv_frame(sock: socket.socket) -> Optional[Tuple[int, bytes]]:
 
         payload = _unmask(raw, mask_key) if (masked and raw) else raw
 
-        # Control frames (Close/Ping/Pong) are never fragmented
+        # Control frames (Close/Ping/Pong) may legally appear mid-fragment (RFC 6455 §5.4)
         if opcode >= 0x8:
+            if opcode == 0x8:
+                return 0x8, payload
+            if msg_opcode != -1 and on_control is not None:
+                on_control(opcode, payload)
+                continue
             return opcode, payload
 
         if msg_opcode == -1:
@@ -123,36 +151,66 @@ def pack_screen_png_packet(fb_w: int, fb_h: int, png_bytes: bytes) -> bytes:
 
 
 class WSClient:
+    """Non-blocking WebSocket client with bounded drop-oldest binary queue so slow tabs never stall RFB."""
+
     def __init__(self, sock: socket.socket) -> None:
         self.sock = sock
-        self._lock = threading.Lock()
         self.alive = True
+        self._cond = threading.Condition()
+        self._ctrl_q: Deque[bytes] = collections.deque(maxlen=32)
+        self._bin_q: Deque[bytes] = collections.deque(maxlen=6)
+        self._writer = threading.Thread(
+            target=self._write_loop, name="musedroid-ws-tx", daemon=True
+        )
+        self._writer.start()
+
+    def _enqueue(self, frame: bytes, is_binary: bool) -> bool:
+        if not self.alive:
+            return False
+        with self._cond:
+            if not self.alive:
+                return False
+            if is_binary:
+                self._bin_q.append(frame)  # maxlen=6 automatically drops stale oldest frame!
+            else:
+                self._ctrl_q.append(frame)
+            self._cond.notify()
+        return True
 
     def send_text(self, text: str) -> bool:
-        return self._send_raw(ws_encode_frame(text.encode("utf-8"), opcode=1))
+        return self._enqueue(ws_encode_frame(text.encode("utf-8"), opcode=1), is_binary=False)
 
     def send_binary(self, data: bytes) -> bool:
-        return self._send_raw(ws_encode_frame(data, opcode=2))
+        return self._enqueue(ws_encode_frame(data, opcode=2), is_binary=True)
 
     def send_json(self, obj: Dict[str, Any]) -> bool:
         return self.send_text(json.dumps(obj, ensure_ascii=False))
 
     def send_pong(self, payload: bytes) -> bool:
-        return self._send_raw(ws_encode_frame(payload, opcode=0xA))
+        return self._enqueue(ws_encode_frame(payload, opcode=0xA), is_binary=False)
 
-    def _send_raw(self, frame: bytes) -> bool:
-        if not self.alive:
-            return False
-        try:
-            with self._lock:
+    def send_close(self) -> None:
+        self._enqueue(ws_encode_frame(b"", opcode=0x8), is_binary=False)
+
+    def _write_loop(self) -> None:
+        while True:
+            with self._cond:
+                while self.alive and not self._ctrl_q and not self._bin_q:
+                    self._cond.wait(timeout=1.0)
+                if not self.alive and not self._ctrl_q:
+                    break
+                frame = self._ctrl_q.popleft() if self._ctrl_q else self._bin_q.popleft()
+            try:
+                self.sock.settimeout(2.5)
                 self.sock.sendall(frame)
-            return True
-        except OSError:
-            self.alive = False
-            return False
+            except OSError:
+                self.alive = False
+                break
 
     def close(self) -> None:
-        self.alive = False
+        with self._cond:
+            self.alive = False
+            self._cond.notify_all()
         try:
             self.sock.close()
         except OSError:
@@ -257,6 +315,50 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
     def ctrl(self) -> PhoneController:
         return self.server.controller
 
+    # -- Localhost CSWSH / CSRF / DNS-Rebinding Guards --
+    def _is_allowed_host(self) -> bool:
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if not host_hdr:
+            return True
+        # Strip port safely (handle IPv6 [::1]:port)
+        if host_hdr.startswith("["):
+            hostname = host_hdr.split("]")[0].lstrip("[")
+        else:
+            hostname = host_hdr.split(":", 1)[0]
+        allowed = {"127.0.0.1", "localhost", "::1", self.ctrl.config.host.lower()}
+        if self.ctrl.config.host in ("0.0.0.0", "::"):
+            return True
+        return hostname in allowed
+
+    def _is_allowed_origin(self, require_same_origin: bool = True) -> bool:
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True  # Allow CLI / curl / MCP local calls (browsers always send Origin on cross-site/WS)
+        if not require_same_origin:
+            return True
+        parsed = urlparse(origin)
+        host = (parsed.hostname or "").lower()
+        allowed = {"127.0.0.1", "localhost", "::1", self.ctrl.config.host.lower()}
+        if self.ctrl.config.host in ("0.0.0.0", "::"):
+            return True
+        return parsed.scheme in ("http", "https") and host in allowed
+
+    def _check_mutation_security(self) -> bool:
+        if not self._is_allowed_host():
+            self._send_json({"ok": False, "error": "Forbidden Host header"}, 403)
+            return False
+        if not self._is_allowed_origin(require_same_origin=True):
+            self._send_json({"ok": False, "error": "Cross-origin mutation blocked (CSRF protection)"}, 403)
+            return False
+        # Require JSON or octet-stream on requests with body to block text/plain form no-cors CSRF
+        length = int(self.headers.get("Content-Length", "0") or "0") if (self.headers.get("Content-Length", "0") or "0").isdigit() else 0
+        if length > 0:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype not in ("application/json", "application/octet-stream"):
+                self._send_json({"ok": False, "error": f"Unsupported Content-Type: {ctype}"}, 415)
+                return False
+        return True
+
     def _parse_int_tail(self, path: str) -> Optional[int]:
         tail = path.rsplit("/", 1)[-1]
         if tail.isdigit():
@@ -280,12 +382,34 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return obj
 
+    def _stream_body_to_file(self, target_path: Path) -> int:
+        """Stream raw binary HTTP body straight to disk in 64KB chunks (0 RAM spike!)."""
+        raw_len = self.headers.get("Content-Length", "0") or "0"
+        if not raw_len.isdigit():
+            raise ValueError("Invalid Content-Length header")
+        remaining = int(raw_len)
+        if remaining <= 0:
+            raise ValueError("Empty upload body")
+        if remaining > MAX_UPLOAD_BYTES:
+            raise ValueError(f"Upload exceeds limit ({MAX_UPLOAD_BYTES // (1024*1024)}MB)")
+        written = 0
+        with open(target_path, "wb") as fp:
+            while remaining > 0:
+                chunk = self.rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                fp.write(chunk)
+                written += len(chunk)
+                remaining -= len(chunk)
+        return written
+
     def _send_json(self, data: Any, status: int = 200) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
@@ -299,26 +423,38 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
-    def _serve_file(self, fpath: Path, allow_range: bool = False) -> None:
+    def _serve_file(self, fpath: Path, allow_range: bool = False, is_user_media: bool = False) -> None:
         if not fpath.exists() or not fpath.is_file():
             self._send_json({"error": "Not found"}, 404)
             return
         mime, _ = mimetypes.guess_type(str(fpath))
         ctype = mime or "application/octet-stream"
-        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+        extra: Dict[str, str] = {"X-Content-Type-Options": "nosniff"}
+
+        if is_user_media:
+            # NEVER serve user-uploaded .svg/.html/.js inline on localhost origin (anti-Stored-XSS!)
+            extra["Content-Security-Policy"] = "sandbox"
+            if ctype not in SAFE_MEDIA_MIMES:
+                ctype = "application/octet-stream"
+                extra["Content-Disposition"] = f'attachment; filename="{fpath.name}"'
+        elif ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
             ctype += "; charset=utf-8"
 
         size = fpath.stat().st_size
         start = 0
         end = size - 1
         status = 200
-        extra: Dict[str, str] = {"Accept-Ranges": "bytes"} if allow_range else {"Cache-Control": "no-cache"}
+        if allow_range:
+            extra["Accept-Ranges"] = "bytes"
+        else:
+            extra["Cache-Control"] = "no-cache"
 
         range_hdr = self.headers.get("Range") if allow_range else None
         if range_hdr and range_hdr.startswith("bytes="):
@@ -329,7 +465,6 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
                 return
             try:
                 if start_s == "" and end_s != "":
-                    # Suffix range: bytes=-500 (last 500 bytes)
                     suffix_len = int(end_s)
                     if suffix_len <= 0:
                         raise ValueError()
@@ -360,7 +495,6 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
 
-        # Stream in 64KB chunks so large videos NEVER spike daemon RAM!
         if remaining > 0:
             try:
                 with open(fpath, "rb") as fp:
@@ -376,6 +510,9 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
 
     # -- WebSocket upgrade --
     def _handle_websocket(self) -> None:
+        if not self._is_allowed_host() or not self._is_allowed_origin(require_same_origin=True):
+            self._send_json({"error": "Cross-origin WebSocket rejected (CSWSH protection)"}, 403)
+            return
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
             self._send_json({"error": "Missing Sec-WebSocket-Key"}, 400)
@@ -392,7 +529,6 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         )
         self.connection.sendall(resp.encode("ascii"))
         self.connection.settimeout(None)
-        # CRITICAL: tell BaseHTTPRequestHandler not to attempt HTTP/1.1 keep-alive after WS closes!
         self.close_connection = True
 
         client = WSClient(self.connection)
@@ -405,12 +541,23 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             if full:
                 client.send_binary(pack_screen_rect_packet(*full))
 
+            def _on_interleaved_ctrl(op: int, pl: bytes) -> None:
+                if op == 0x9:
+                    client.send_pong(pl)
+
             while client.alive:
-                frame = ws_recv_frame(self.connection)
+                try:
+                    rlist, _, _ = select.select([self.connection], [], [], 1.0)
+                except (OSError, ValueError):
+                    break
+                if not rlist:
+                    continue
+                frame = ws_recv_frame(self.connection, on_control=_on_interleaved_ctrl)
                 if frame is None:
                     break
                 opcode, payload = frame
                 if opcode == 0x8:
+                    client.send_close()
                     break
                 elif opcode == 0x9:
                     client.send_pong(payload)
@@ -434,6 +581,17 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
                 )
             except (TypeError, ValueError):
                 pass
+        elif mtype == "swipe":
+            try:
+                self.ctrl.engine.send_swipe(
+                    int(msg.get("x1", 0)),
+                    int(msg.get("y1", 0)),
+                    int(msg.get("x2", 0)),
+                    int(msg.get("y2", 0)),
+                    int(msg.get("duration_ms", 200)),
+                )
+            except (TypeError, ValueError):
+                pass
         elif mtype == "key":
             self.ctrl.engine.send_key(str(msg.get("key", "")), msg.get("down"))
         elif mtype == "request_full_frame":
@@ -446,10 +604,66 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
                     prof = self.ctrl.config.profile
                     client.send_binary(pack_screen_png_packet(prof.width, prof.height, png))
 
+    # -- Direct internal MCP dispatcher (used by HTTP POST /mcp) --
+    def _mcp_local_call(
+        self, path: str, method: str, payload: Optional[Dict[str, Any]], raw: bool
+    ) -> Any:
+        parsed = urlparse(path)
+        p = parsed.path
+        qs = parse_qs(parsed.query)
+        body = payload or {}
+        if p == "/api/muse/brief":
+            return self.ctrl.get_muse_brief()
+        if p == "/api/app/open":
+            return self.ctrl.open_app(str(body.get("app", "home")), body.get("url"), body.get("title"), actor="muse-mcp")
+        if p == "/api/notes" and method == "POST":
+            return {"ok": True, "note": self.ctrl.add_note(str(body.get("title", "")), str(body.get("body", "")), bool(body.get("pinned", False)), actor="muse-mcp")}
+        if p == "/api/messages" and method == "POST":
+            return {"ok": True, "message": self.ctrl.send_message(str(body.get("sender", "Muse")), str(body.get("body", "")), actor="muse-mcp")}
+        if p == "/api/engine/start":
+            res = self.ctrl.engine.start(body.get("backend"))
+            if res.get("ok"):
+                self.ctrl.active_mode = "android"
+                self.ctrl.active_app = "android-engine"
+            self.ctrl._notify_state("engine_start")
+            return res
+        if p == "/api/engine/freeze":
+            res = self.ctrl.engine.freeze(reason="muse-mcp")
+            self.ctrl._notify_state("engine_freeze")
+            return res
+        if p == "/api/engine/stop":
+            res = self.ctrl.engine.stop()
+            self.ctrl._notify_state("engine_stop")
+            return res
+        if p == "/api/engine/ui":
+            return self.ctrl.engine.get_ui_tree(include_all=(qs.get("all", ["0"])[0] == "1"))
+        if p == "/api/engine/find-tap":
+            return self.ctrl.engine.find_and_tap(body.get("ref"), body.get("text"), body.get("id"))
+        if p == "/api/engine/tap":
+            return self.ctrl.engine.send_tap(int(body.get("x", 0)), int(body.get("y", 0)))
+        if p == "/api/engine/swipe":
+            return self.ctrl.engine.send_swipe(int(body["x1"]), int(body["y1"]), int(body["x2"]), int(body["y2"]), int(body.get("duration_ms", 240)))
+        if p == "/api/engine/text":
+            return self.ctrl.engine.send_text(str(body.get("text", "")))
+        if p == "/api/engine/key":
+            return self.ctrl.engine.send_key(str(body.get("key", "")))
+        if p == "/api/engine/screen.png":
+            return self.ctrl.engine.get_screenshot_png() or {"ok": False, "error": "No active screen"}
+        if p == "/api/browser/reader":
+            return fetch_reader_view(qs.get("url", [""])[0])
+        if p == "/api/storage/compact":
+            return self.ctrl.optimize_all(actor="muse-mcp")
+        return {"ok": False, "error": f"Unsupported MCP path: {p}"}
+
     # -- HTTP routing --
     def do_GET(self) -> None:
+        if not self._is_allowed_host():
+            self._send_json({"error": "Forbidden Host header"}, 403)
+            return
+
         parsed = urlparse(self.path)
         path = parsed.path
+        qs = parse_qs(parsed.query)
 
         if path == "/ws" and self.headers.get("Upgrade", "").lower() == "websocket":
             self._handle_websocket()
@@ -463,7 +677,7 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/media/"):
             fname = Path(unquote(path[len("/media/"):])).name
-            self._serve_file(self.ctrl.config.media_dir / fname, allow_range=True)
+            self._serve_file(self.ctrl.config.media_dir / fname, allow_range=True, is_user_media=True)
             return
 
         if path == "/api/health":
@@ -481,11 +695,15 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         if path == "/api/probe":
             self._send_json(self.ctrl.engine.refresh_capabilities().to_dict())
             return
+        if path == "/api/browser/reader":
+            target_url = qs.get("url", [""])[0]
+            res = fetch_reader_view(target_url)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
         if path == "/api/notes":
             self._send_json({"notes": self.ctrl.storage.list_notes()})
             return
         if path == "/api/messages":
-            qs = parse_qs(parsed.query)
             ch = qs.get("channel", [None])[0]
             self._send_json({"messages": self.ctrl.storage.list_messages(ch)})
             return
@@ -507,8 +725,26 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         if path == "/api/engine/status":
             self._send_json(self.ctrl.engine.status())
             return
+        if path == "/api/engine/ui":
+            inc_all = qs.get("all", ["0"])[0] == "1"
+            res = self.ctrl.engine.get_ui_tree(include_all=inc_all)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
         if path == "/api/engine/logs":
             self._send_json({"ok": True, "log": self.ctrl.engine.get_qemu_log_tail()})
+            return
+        if path == "/api/engine/pull":
+            remote_path = qs.get("path", [""])[0]
+            ok, data = self.ctrl.engine.adb.pull_file_bytes(remote_path)
+            if not ok or not isinstance(data, bytes):
+                self._send_json({"ok": False, "error": str(data)}, 400)
+                return
+            fname = Path(remote_path).name or "download.bin"
+            self._send_bytes(
+                data,
+                "application/octet-stream",
+                extra_headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
             return
         if path == "/api/engine/screen.png":
             png = self.ctrl.engine.get_screenshot_png()
@@ -521,12 +757,71 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         self._send_json({"error": f"Unknown endpoint: {path}"}, 404)
 
     def do_POST(self) -> None:
+        if not self._check_mutation_security():
+            return
+
         parsed = urlparse(self.path)
         path = parsed.path
+        qs = parse_qs(parsed.query)
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+
+        # Streaming zero-spike binary upload endpoints (64KB chunks straight to disk!)
+        if ctype == "application/octet-stream":
+            if path == "/api/apps/apk":
+                raw_name = unquote(qs.get("filename", ["app.apk"])[0])
+                safe = _safe_filename(raw_name, "app.apk")
+                if not safe.lower().endswith(".apk"):
+                    safe += ".apk"
+                target = self.ctrl.config.apks_dir / safe
+                try:
+                    nbytes = self._stream_body_to_file(target)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                    return
+                res = self.ctrl.register_saved_apk(target, nbytes, actor=qs.get("actor", ["user"])[0])
+                self._send_json(res, 201)
+                return
+
+            if path == "/api/media":
+                raw_name = unquote(qs.get("filename", ["media.bin"])[0])
+                title = unquote(qs.get("title", [raw_name])[0])
+                kind = qs.get("kind", ["video"])[0]
+                safe_name = f"{int(time.time())}_{_safe_filename(raw_name, 'media.bin')}"
+                target = self.ctrl.config.media_dir / safe_name
+                try:
+                    nbytes = self._stream_body_to_file(target)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                    return
+                item = self.ctrl.register_saved_media(title, kind, target, nbytes, actor=qs.get("actor", ["user"])[0])
+                self._send_json({"ok": True, "media": item}, 201)
+                return
+
+            if path == "/api/engine/push":
+                raw_name = unquote(qs.get("filename", ["file.bin"])[0])
+                safe = _safe_filename(raw_name, "file.bin")
+                tmp_path = self.ctrl.config.runtime_dir / safe
+                try:
+                    self._stream_body_to_file(tmp_path)
+                    ok, msg = self.ctrl.engine.adb.push_file(tmp_path)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+                self._send_json({"ok": ok, "remote": msg if ok else "", "error": "" if ok else msg}, 200 if ok else 400)
+                return
+
         try:
             body = self._read_json_body()
         except Exception as exc:
             self._send_json({"ok": False, "error": f"Invalid JSON: {exc}"}, 400)
+            return
+
+        # HTTP JSON-RPC 2.0 MCP endpoint
+        if path == "/mcp":
+            resp = handle_mcp_request(body, self._mcp_local_call)
+            if resp is None:
+                self._send_json({"ok": True}, 202)
+            else:
+                self._send_json(resp, 200)
             return
 
         actor = str(body.get("actor", "user"))
@@ -688,6 +983,12 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             self.ctrl._notify_state("engine_attach")
             self._send_json(res, 200 if res.get("ok") else 400)
             return
+        if path == "/api/engine/find-tap":
+            res = self.ctrl.engine.find_and_tap(
+                ref=body.get("ref"), text=body.get("text"), res_id=body.get("id")
+            )
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
         if path == "/api/engine/tap":
             try:
                 x, y = int(body.get("x", 0)), int(body.get("y", 0))
@@ -740,6 +1041,8 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         self._send_json({"error": f"Unknown POST endpoint: {path}"}, 404)
 
     def do_PUT(self) -> None:
+        if not self._check_mutation_security():
+            return
         path = urlparse(self.path).path
         try:
             body = self._read_json_body()
@@ -769,6 +1072,8 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         self._send_json({"error": f"Unknown PUT endpoint: {path}"}, 404)
 
     def do_DELETE(self) -> None:
+        if not self._check_mutation_security():
+            return
         path = urlparse(self.path).path
         if path.startswith("/api/notes/"):
             nid = self._parse_int_tail(path)

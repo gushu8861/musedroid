@@ -9,9 +9,16 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
 from . import __version__
-from .config import PROFILES, MuseDroidConfig
+from .config import (
+    PROFILES,
+    VALID_BACKENDS,
+    VALID_DISK_BUSES,
+    VALID_VGA_MODES,
+    MuseDroidConfig,
+)
 from .engine import AndroidMicroEngine
 from .probe import get_disk_summary, get_process_rss_mb
 from .storage import PhoneStorage
@@ -38,19 +45,28 @@ def _safe_filename(name: str, fallback: str = "file.bin") -> str:
 
 
 def sanitize_url(url: str, allow_relative_media: bool = False) -> str:
-    """Allow only safe http(s) URLs (and optionally /media/*) to prevent javascript:/data: XSS."""
+    """Strictly allow only safe http(s) URLs (and optionally /media/*), preventing XSS/CRLF."""
     raw = (url or "").strip()
     if not raw:
         return ""
-    if allow_relative_media and raw.startswith("/media/"):
+    if any(c in raw for c in ("\r", "\n", "\x00")):
+        raise ValueError("URL contains forbidden control characters")
+    if allow_relative_media and raw.startswith("/media/") and ".." not in raw:
         return raw
-    lower = raw.lower()
-    if lower.startswith(("http://", "https://")):
+    if raw.startswith("//"):
+        raise ValueError("Protocol-relative URLs are not allowed")
+    parsed = urlparse(raw)
+    if parsed.scheme:
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Unsupported or invalid URL: {raw[:50]}")
         return raw
-    # Reject dangerous schemes explicitly
-    if ":" in raw.split("/", 1)[0]:
-        raise ValueError(f"Unsupported URL scheme: {raw[:40]}")
-    return "https://" + raw
+    candidate = "https://" + raw
+    p2 = urlparse(candidate)
+    if not p2.netloc or "." not in p2.hostname if p2.hostname else True:
+        # Still permit localhost or hostname without dot if explicit http:// was given above
+        if not p2.hostname:
+            raise ValueError(f"Invalid URL host: {raw[:50]}")
+    return candidate
 
 
 class PhoneController:
@@ -66,6 +82,7 @@ class PhoneController:
         self._event_listeners: List[EventCallback] = []
         self._started_at = time.time()
         self._state_rev = 1
+        self._disk_cache: Tuple[float, Dict[str, float]] = (0.0, {})
 
         settings = self.storage.get_settings()
         self.active_mode: str = settings.get("active_mode", "virtual")
@@ -79,6 +96,17 @@ class PhoneController:
         self.engine.stop_watchdog()
         self.engine.stop()
         self.storage.close()
+
+    def invalidate_disk_cache(self) -> None:
+        self._disk_cache = (0.0, {})
+
+    def _get_disk_summary_cached(self) -> Dict[str, float]:
+        now = time.time()
+        if self._disk_cache[1] and (now - self._disk_cache[0]) < 5.0:
+            return dict(self._disk_cache[1])
+        summary = get_disk_summary(self.config.home_dir)
+        self._disk_cache = (now, summary)
+        return dict(summary)
 
     def add_event_listener(self, cb: EventCallback) -> None:
         with self._lock:
@@ -109,10 +137,10 @@ class PhoneController:
         self.emit("toast", self.toast_message)
 
     # -- Telemetry & snapshots --
-    def get_telemetry(self) -> Dict[str, Any]:
+    def get_telemetry(self, eng_status: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         daemon_rss = get_process_rss_mb()
-        eng = self.engine.status()
-        disk = get_disk_summary(self.config.home_dir)
+        eng = eng_status if eng_status is not None else self.engine.status()
+        disk = self._get_disk_summary_cached()
         return {
             "daemon_rss_mb": daemon_rss,
             "guest_rss_mb": eng["guest_rss_mb"],
@@ -133,7 +161,7 @@ class PhoneController:
     def get_muse_brief(self) -> Dict[str, Any]:
         """Compact, low-token summary crafted specifically for Meta Muse AI agent context."""
         eng = self.engine.status()
-        tel = self.get_telemetry()
+        tel = self.get_telemetry(eng_status=eng)
         notes = self.storage.list_notes()
         msgs = self.storage.list_messages()
         unread = [m for m in msgs if not m["is_read"]]
@@ -164,6 +192,7 @@ class PhoneController:
         settings = self.storage.get_settings()
         messages = self.storage.list_messages()
         unread = sum(1 for m in messages if not m["is_read"])
+        eng = self.engine.status()  # Single call (no duplicate qemu-img overhead!)
         return {
             "version": __version__,
             "state_rev": self._state_rev,
@@ -182,9 +211,9 @@ class PhoneController:
             "media": self.storage.list_media(),
             "alarms": self.storage.list_alarms(),
             "activity": self.storage.list_activity(25),
-            "engine": self.engine.status(),
+            "engine": eng,
             "capabilities": self.engine.caps.to_dict(),
-            "telemetry": self.get_telemetry(),
+            "telemetry": self.get_telemetry(eng_status=eng),
             "config": self.config.to_dict(),
             "profiles": {k: asdict(v) for k, v in PROFILES.items()},
         }
@@ -248,8 +277,14 @@ class PhoneController:
             self.config.profile_name = updates["profile_name"]
             self.engine.rfb.fps = self.config.profile.fps
             changed_config = True
-        if "preferred_backend" in updates:
+        if "preferred_backend" in updates and str(updates["preferred_backend"]) in VALID_BACKENDS:
             self.config.preferred_backend = str(updates["preferred_backend"])
+            changed_config = True
+        if "vga_mode" in updates and str(updates["vga_mode"]) in VALID_VGA_MODES:
+            self.config.vga_mode = str(updates["vga_mode"])
+            changed_config = True
+        if "disk_bus" in updates and str(updates["disk_bus"]) in VALID_DISK_BUSES:
+            self.config.disk_bus = str(updates["disk_bus"])
             changed_config = True
         if "remote_adb_target" in updates:
             self.config.remote_adb_target = str(updates["remote_adb_target"]).strip()
@@ -258,6 +293,12 @@ class PhoneController:
             changed_config = True
         if "base_image_path" in updates:
             self.config.base_image_path = str(updates["base_image_path"]).strip()
+            changed_config = True
+        if "iso_path" in updates:
+            self.config.iso_path = str(updates["iso_path"]).strip()
+            changed_config = True
+        if "guest_proxy_relay" in updates:
+            self.config.guest_proxy_relay = bool(updates["guest_proxy_relay"])
             changed_config = True
         if changed_config:
             self.config.save()
@@ -318,6 +359,17 @@ class PhoneController:
             self._notify_state("bookmarks")
         return ok
 
+    def register_saved_media(
+        self, title: str, kind: str, saved_path: Path, size_bytes: int, actor: str = "user"
+    ) -> Dict[str, Any]:
+        item = self.storage.add_media(
+            title or saved_path.name, kind, "local", f"/media/{saved_path.name}", size_bytes
+        )
+        self.invalidate_disk_cache()
+        self.storage.log_activity(actor, "add_media", item["title"])
+        self._notify_state("media")
+        return item
+
     def add_media(
         self,
         title: str,
@@ -332,17 +384,15 @@ class PhoneController:
             safe_name = f"{int(time.time())}_{_safe_filename(filename, 'media.bin')}"
             target = self.config.media_dir / safe_name
             target.write_bytes(raw)
-            item = self.storage.add_media(
-                title or filename, kind, "local", f"/media/{safe_name}", len(raw)
-            )
+            return self.register_saved_media(title or filename, kind, target, len(raw), actor=actor)
         elif url:
             safe_url = sanitize_url(url, allow_relative_media=True)
             item = self.storage.add_media(title or safe_url, kind, "url", safe_url, 0)
+            self.storage.log_activity(actor, "add_media", item["title"])
+            self._notify_state("media")
+            return item
         else:
             raise ValueError("Provide either url or (filename + content_b64)")
-        self.storage.log_activity(actor, "add_media", item["title"])
-        self._notify_state("media")
-        return item
 
     def delete_media(self, media_id: int) -> bool:
         removed = self.storage.delete_media(media_id)
@@ -356,6 +406,7 @@ class PhoneController:
                     fpath.unlink()
                 except OSError:
                     pass
+        self.invalidate_disk_cache()
         self._notify_state("media")
         return True
 
@@ -384,6 +435,28 @@ class PhoneController:
         self._notify_state("apps")
         return app
 
+    def register_saved_apk(self, apk_path: Path, size_bytes: int, actor: str = "user") -> Dict[str, Any]:
+        safe = apk_path.name
+        pkg_id = f"apk.{safe[:-4]}" if safe.lower().endswith(".apk") else f"apk.{safe}"
+        app = self.storage.register_app(
+            pkg_id, safe[:-4] if safe.lower().endswith(".apk") else safe, "apk", str(apk_path), "android", size_bytes
+        )
+        adb_result = {"installed": False, "message": "已保存至 APK 仓库；启动真安卓引擎连接 ADB 后可一键推送安装。"}
+        # Never stall attempting ADB push during demo-rfb mode or when ADB isn't actually connected!
+        if (
+            self.engine.state in ("running", "frozen")
+            and self.engine.active_backend not in ("demo-rfb", "virtual-desktop", "")
+            and self.engine.adb.available
+            and self.engine.adb.is_connected()
+        ):
+            self.engine.touch_activity(auto_wake=True)
+            ok, msg = self.engine.adb.install_apk(apk_path)
+            adb_result = {"installed": ok, "message": msg}
+        self.invalidate_disk_cache()
+        self.storage.log_activity(actor, "install_apk", safe)
+        self._notify_state("apps")
+        return {"ok": True, "app": app, "adb": adb_result}
+
     def upload_and_install_apk(
         self, filename: str, raw_bytes: bytes, actor: str = "user"
     ) -> Dict[str, Any]:
@@ -392,24 +465,12 @@ class PhoneController:
             safe += ".apk"
         apk_path = self.config.apks_dir / safe
         apk_path.write_bytes(raw_bytes)
-        pkg_id = f"apk.{safe[:-4]}"
-        app = self.storage.register_app(
-            pkg_id, safe[:-4], "apk", str(apk_path), "android", len(raw_bytes)
-        )
-        adb_result = {"installed": False, "message": "已保存至 APK 仓库；启动真安卓引擎连接 ADB 后可一键推送安装。"}
-        if self.engine.state in ("running", "frozen") and self.engine.adb.available:
-            self.engine.touch_activity(auto_wake=True)
-            ok, msg = self.engine.adb.install_apk(apk_path)
-            adb_result = {"installed": ok, "message": msg}
-        self.storage.log_activity(actor, "install_apk", safe)
-        self._notify_state("apps")
-        return {"ok": True, "app": app, "adb": adb_result}
+        return self.register_saved_apk(apk_path, len(raw_bytes), actor=actor)
 
     def remove_app(self, pkg_id: str) -> bool:
         removed = self.storage.remove_app(pkg_id)
         if not removed:
             return False
-        # Clean up stored .apk file on disk so storage never leaks!
         if removed.get("kind") == "apk" and removed.get("launch_target"):
             try:
                 apk_path = Path(removed["launch_target"]).resolve()
@@ -417,19 +478,25 @@ class PhoneController:
                     apk_path.unlink()
             except OSError:
                 pass
+        self.invalidate_disk_cache()
         self._notify_state("apps")
         return True
 
-    # -- Storage & memory optimization --
     def optimize_all(self, actor: str = "user") -> Dict[str, Any]:
         db_res = self.storage.compact()
         img_res: Dict[str, Any] = {"skipped": True, "reason": "engine running or no overlay"}
         if self.engine.state == "stopped" and self.config.overlay_image.exists():
             img_res = self.engine.compact_images()
         adb_res: Dict[str, Any] = {}
-        if self.engine.state == "running" and self.engine.adb.available and self.engine.adb.is_connected():
+        if (
+            self.engine.state == "running"
+            and self.engine.active_backend != "demo-rfb"
+            and self.engine.adb.available
+            and self.engine.adb.is_connected()
+        ):
             prof = self.config.profile
             adb_res = self.engine.adb.apply_extreme_tuning(prof.width, prof.height, prof.dpi)
+        self.invalidate_disk_cache()
         self.storage.log_activity(actor, "optimize_all", {"db": db_res, "img": img_res})
         self._notify_state("optimize")
         return {

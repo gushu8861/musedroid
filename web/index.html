@@ -61,7 +61,10 @@
                 </div>
               </div>
               <div class="android-quickbar">
-                <button class="mini-btn" id="btn-adb-text" title="发送文字到真安卓">输入文字</button>
+                <form class="inline-form" id="adb-text-form" style="flex:1">
+                  <input id="adb-text-input" placeholder="输入文本发到安卓..." style="padding:3px 7px;font-size:11px" />
+                  <button class="mini-btn" type="submit" title="发送文字">发送</button>
+                </form>
                 <button class="mini-btn" id="btn-engine-freeze-mini" title="冻结休眠释放CPU">冻结</button>
                 <button class="mini-btn" id="btn-engine-shot" title="打开实时PNG截图">截屏</button>
               </div>
@@ -118,9 +121,9 @@
         <div class="section-head">
           <h2>真安卓微缩引擎控制</h2>
           <select id="select-profile" class="compact-select" title="压缩档位">
-            <option value="ultra_micro">极致微缩 (512MB)</option>
-            <option value="compact">紧凑省流 (768MB)</option>
-            <option value="balanced">均衡兼容 (1.25GB)</option>
+            <option value="ultra_micro">极致微缩 (512MB·32位)</option>
+            <option value="compact">紧凑省流 (1024MB·64位)</option>
+            <option value="balanced">均衡兼容 (1.5GB)</option>
           </select>
         </div>
         <div class="btn-grid">

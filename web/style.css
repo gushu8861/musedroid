@@ -282,7 +282,7 @@ button:active { transform: scale(0.97); }
   padding: 10px;
 }
 .card-title { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
-.card-meta { font-size: 11px; color: var(--muted); }
+.card-meta { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 .card-text { font-size: 12px; color: #dbeafe; white-space: pre-wrap; line-height: 1.45; margin-top: 4px; }
 
 input, textarea, select {

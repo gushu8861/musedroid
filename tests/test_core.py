@@ -95,7 +95,7 @@ class TestMuseDroidCore(unittest.TestCase):
 
         reloaded = MuseDroidConfig.load(self.home)
         self.assertEqual(reloaded.profile.name, "compact")
-        self.assertEqual(reloaded.profile.ram_mb, 768)
+        self.assertEqual(reloaded.profile.ram_mb, 1024)
         self.assertEqual(reloaded.remote_adb_target, "10.0.0.5:5555")
 
     def test_probe_and_telemetry(self) -> None:
@@ -155,10 +155,12 @@ class TestMuseDroidCore(unittest.TestCase):
         eng = AndroidMicroEngine(self.cfg)
         tcg_cmd = eng.build_qemu_command("qemu-tcg", PROFILES["ultra_micro"])
         joined = " ".join(tcg_cmd)
-        self.assertIn("-accel tcg,thread=multi,tb-size=32", joined)
+        self.assertIn("-accel tcg,thread=multi,tb-size=128", joined)
+        self.assertIn("-cpu Westmere", joined)
         self.assertIn("-m 512M", joined)
         self.assertIn("mem-merge=on", joined)
-        self.assertIn("virtio-balloon-pci", joined)
+        self.assertIn("virtio-balloon-pci,id=balloon0,free-page-reporting=on", joined)
+        self.assertIn("-device virtio-rng-pci", joined)
         self.assertIn("discard=unmap,detect-zeroes=unmap", joined)
         self.assertIn("-display none", joined)
         self.assertIn("-netdev user", joined)
@@ -166,7 +168,7 @@ class TestMuseDroidCore(unittest.TestCase):
 
         kvm_cmd = eng.build_qemu_command("qemu-kvm", PROFILES["compact"])
         self.assertIn("-enable-kvm", kvm_cmd)
-        self.assertIn("768M", kvm_cmd)
+        self.assertIn("1024M", kvm_cmd)
 
         redroid_cmd = eng.build_redroid_command(PROFILES["ultra_micro"])
         r_joined = " ".join(redroid_cmd)

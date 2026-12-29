@@ -14,11 +14,11 @@ MuseDroid 通过双模架构同时解决「极小占用」「流畅观看」与�
 
 | 维度 | 模式 1：轻量虚拟安卓手机（默认常驻） | 模式 2：真安卓微缩引擎（按需唤醒） |
 | :--- | :--- | :--- |
-| **运行内存 (RSS)** | **~20–30 MB**（零 Node/Electron，纯 Python 3 标准库） | **512 MB**（极致微缩档）/ 768 MB（紧凑档），闲置自动 VirtIO 气球收缩 |
-| **磁盘占用** | **~240 KB** 程序本体 + 增量压缩 SQLite | **~350–600 MB** 只读 `zstd` 压缩底座 + **~0.2 MB** 初始 CoW 增量盘 |
-| **CPU 占用** | 几乎 0%（事件驱动） | 闲置 120 秒后通过 QMP 自动冻结至 **0% CPU**，点击秒级唤醒 |
-| **核心能力** | 拟真安卓桌面、移动浏览器、影院观看、备忘录、消息/日记、相册媒体、PWA 应用、闹钟、计算器 | 自动探测最佳后端：`QEMU-KVM` > `Redroid容器` > **零特权纯用户态 `QEMU-TCG`** > `远程 ADB 极轻桥接` |
-| **离线 / 防火墙兼容** | **100% 离线零外部 CDN**，完美适配 Muse Sentinel 防火墙 | 纯用户态 SLIRP 网络，无需 `CAP_NET_ADMIN` / root 权限 |
+| **运行内存 (RSS)** | **~25–35 MB**（零 Node/Electron，纯 Python 3 标准库） | **512 MB**（32位/Go 极致档）/ **1024 MB**（64位推荐，开 `free-page-reporting` 实占 ~450–650 MB） |
+| **磁盘占用** | **~350 KB** 程序本体 + 增量压缩 SQLite | **~350–600 MB** 只读 `zstd` 压缩底座 + **~0.2 MB** 初始 CoW 增量盘 |
+| **CPU 占用** | 几乎 0%（事件驱动） | 闲置自动先 `balloon` 缩容再 `stop` 冻结至 **0% CPU**；无观众自动停止 zlib 压缩 |
+| **核心能力** | 拟真安卓桌面、移动浏览器（含 SSRF 防护阅读模式绕过防嵌套）、64KB 流式影院、备忘录、消息/日记、相册、PWA、闹钟、计算器 | 自动探测最佳后端：`QEMU-KVM` > `Redroid` > **零特权 `QEMU-TCG` (`Westmere`+`virtio-rng`+`virtio-vga`)** > `远程 ADB` > `实验性 ATL`；内置 `uiautomator` 无障碍 `@ref` 语义点击 + 原生 MCP 服务 |
+| **离线 / 防火墙兼容** | **100% 离线零外部 CDN**；CLI 自动绕过 `HTTP_PROXY` 适配 Sentinel 防火墙 | 纯用户态 SLIRP + 自动 Sentinel 宿主机代理中继（`10.0.2.2`），免 `CAP_NET_ADMIN` |
 
 ---
 
@@ -86,12 +86,18 @@ musedroid note add "标题" "正文"                 # 写备忘录
 musedroid msg send "你好！" --sender Muse        # 在手机里发消息/写日记
 musedroid engine start [--backend demo-rfb]     # 启动真安卓或内置模拟真安卓流
 musedroid engine freeze | wake | stop           # 冻结(先气球缩容再停vCPU)/唤醒/停止
-musedroid tap 180 320                           # 点击真安卓屏幕坐标
+musedroid ui [--all]                            # 提取安卓无障碍 UI 控件树 (@e1..@eN，省 10x Token)
+musedroid tap --text "允许" / --ref @e1         # 语义精准点按控件（无需盲猜像素）
+musedroid tap 180 320                           # 坐标点击真安卓屏幕
 musedroid swipe 180 500 180 150                 # 滑动真安卓屏幕
 musedroid key home                              # 发送安卓按键 (home/back/recent/enter)
-musedroid text "hello"                          # 向真安卓输入文本
+musedroid text "hello"                          # 向真安卓输入文本（支持 UTF-8 剪贴板粘贴）
 musedroid screenshot phone.png                  # 抓取实时真安卓 PNG 截屏
-musedroid apk install demo.apk                  # 上传并推送安装 .apk
+musedroid push local.jpg                        # 推送文件到安卓 /sdcard/Download/
+musedroid pull /sdcard/Download/a.txt ./a.txt   # 从安卓拉取文件到本地
+musedroid reader https://news.ycombinator.com   # 移动端阅读模式抓取网页（绕过禁止 iframe）
+musedroid apk install demo.apk                  # 64KB 流式上传并推送安装 .apk（零内存峰值）
+musedroid mcp                                   # 启动零依赖 JSON-RPC 2.0 MCP 服务（也支持 HTTP POST /mcp）
 musedroid compact                               # 一键压缩 SQLite 与 qcow2 磁盘空间
 ```
 

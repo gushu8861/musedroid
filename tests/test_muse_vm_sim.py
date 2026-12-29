@@ -201,9 +201,11 @@ class TestMuseSecureVMSimulation(unittest.TestCase):
                 self.assertEqual(eng.freeze_count, 1)
                 self.assertIn("engine_auto_freeze", events)
 
-                # Verify CRITICAL BUG FIX: `balloon` MUST execute BEFORE `stop`!
+                # Verify CRITICAL BUG FIX: `balloon` MUST execute BEFORE `stop` (with query-balloon convergence)!
                 qmp_seq = json.loads(qmp_log.read_text(encoding="utf-8"))
-                self.assertEqual(qmp_seq[:2], ["balloon", "stop"])
+                self.assertEqual(qmp_seq[0], "balloon")
+                self.assertIn("stop", qmp_seq)
+                self.assertLess(qmp_seq.index("balloon"), qmp_seq.index("stop"))
 
                 # Sending tap while frozen must auto-wake (`cont` -> `balloon`) and deliver tap!
                 tap_res = eng.send_tap(60, 120)
@@ -211,7 +213,8 @@ class TestMuseSecureVMSimulation(unittest.TestCase):
                 self.assertEqual(eng.state, "running")
                 self.assertIn("engine_auto_wake", events)
                 qmp_seq2 = json.loads(qmp_log.read_text(encoding="utf-8"))
-                self.assertEqual(qmp_seq2[:4], ["balloon", "stop", "cont", "balloon"])
+                stop_idx = qmp_seq2.index("stop")
+                self.assertEqual(qmp_seq2[stop_idx + 1 : stop_idx + 3], ["cont", "balloon"])
 
                 stop_res = eng.stop()
                 self.assertTrue(stop_res["ok"])

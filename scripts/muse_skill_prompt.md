@@ -24,10 +24,13 @@ git clone https://github.com/gushu8861/musedroid.git && cd musedroid && bash ins
    - 写自己的手机备忘录：`musedroid note add "今日想法" "内容..."`
    - 给手机发消息/写日记：`musedroid msg send "今天状态很好！" --sender Muse`
 2. **仅在需要运行原生 `.apk` 安卓应用时唤醒「真安卓引擎」**：
-   - 唤醒：`musedroid engine start`
-   - 安装 APK：`musedroid apk install /path/to/app.apk`
-   - 点按/滑动/按键/输入：`musedroid tap 180 320`、`musedroid swipe 180 500 180 150`、`musedroid key home`、`musedroid text "hello"`
+   - 唤醒：`musedroid engine start`（零镜像演示可用 `musedroid engine start --backend demo-rfb`）
+   - **语义精准操作（强烈推荐，省 10 倍视觉 Token）**：
+     - 列出当前屏幕所有可交互控件：`musedroid ui`（输出 `@e1..@eN` 与文字/坐标）
+     - 按文字或编号点按：`musedroid tap --text "Settings"` 或 `musedroid tap --ref @e1`
+   - 坐标点按/滑动/按键/输入/文件互传：`musedroid tap 180 320`、`musedroid swipe 180 500 180 150`、`musedroid key home`、`musedroid text "hello"`、`musedroid push file.txt`
    - 截屏观看：`musedroid screenshot /tmp/phone.png`
-   - **用完立刻冻结或停止以释放内存**：`musedroid engine freeze`（0% CPU 毫秒唤醒）或 `musedroid engine stop`（彻底释放全部 RAM）
+   - 也可直接通过 **MCP 协议**（`musedroid mcp` 或 `POST http://127.0.0.1:8765/mcp`）调用全部手机工具！
+   - **用完立刻冻结或停止以释放内存**：`musedroid engine freeze`（先气球缩容再停 vCPU 至 0%）或 `musedroid engine stop`（彻底释放全部 RAM）
 3. **定期清理空间**：
    - `musedroid compact`（自动压缩 SQLite 与离线 qcow2 增量盘）

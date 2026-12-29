@@ -10,6 +10,11 @@
     pointerDown: false,
     toastTimer: null,
     editingNoteId: null,
+    frameChain: Promise.resolve(),
+    readerData: null,
+    readerLoading: false,
+    showBmForm: false,
+    lastWheelTs: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -25,7 +30,7 @@
   function safeUrl(raw, allowMedia = false) {
     const s = String(raw || "").trim();
     if (!s) return "";
-    if (allowMedia && s.startsWith("/media/")) return s;
+    if (allowMedia && s.startsWith("/media/") && !s.includes("..")) return s;
     if (/^https?:\/\//i.test(s)) return s;
     return "";
   }
@@ -52,12 +57,23 @@
     return { ok: resp.ok, data };
   }
 
+  async function uploadBinary(path, file) {
+    const resp = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok && data.error) showToast(data.error);
+    return { ok: resp.ok, data };
+  }
+
   function fmtTime(ts) {
     const d = ts ? new Date(ts * 1000) : new Date();
     return d.toTimeString().slice(0, 5);
   }
 
-  // CSP-safe recursive-descent math evaluator (zero eval / Function)
+  // CSP-safe recursive-descent math evaluator
   function evalMathExpr(expr) {
     const tokens = expr.match(/\d+(?:\.\d+)?|[+\-*/()]/g);
     if (!tokens || tokens.join("") !== expr.replace(/\s+/g, "")) {
@@ -119,7 +135,7 @@
     return map[kind] || map.grid;
   }
 
-  // -- WebSocket + Binary Screen Frame Decoder --
+  // -- WebSocket + Strictly Ordered Binary Screen Frame Decoder --
   function connectWS() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(`${proto}://${location.host}/ws`);
@@ -142,7 +158,7 @@
       setTimeout(connectWS, 2000);
     };
 
-    ws.onmessage = async (ev) => {
+    ws.onmessage = (ev) => {
       if (typeof ev.data === "string") {
         try {
           const msg = JSON.parse(ev.data);
@@ -153,7 +169,11 @@
           }
         } catch (_e) {}
       } else if (ev.data instanceof ArrayBuffer) {
-        await handleBinaryFrame(ev.data);
+        // CRITICAL: serialize async DecompressionStream frames so dirty rects NEVER paint out of order!
+        const frameBuf = ev.data;
+        state.frameChain = state.frameChain
+          .then(() => handleBinaryFrame(frameBuf))
+          .catch(() => {});
       }
     };
   }
@@ -180,31 +200,26 @@
     if (!ctx) return;
 
     if (pktType === 1 && rw > 0 && rh > 0 && typeof DecompressionStream !== "undefined") {
-      try {
-        const ds = new DecompressionStream("deflate");
-        const rawBuf = await new Response(new Blob([payload]).stream().pipeThrough(ds)).arrayBuffer();
-        const pixels = new Uint8ClampedArray(rawBuf);
-        if (pixels.length >= rw * rh * 4) {
-          for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
-          const img = new ImageData(pixels.subarray(0, rw * rh * 4), rw, rh);
-          ctx.putImageData(img, rx, ry);
-        }
-      } catch (_e) {}
+      const ds = new DecompressionStream("deflate");
+      const rawBuf = await new Response(new Blob([payload]).stream().pipeThrough(ds)).arrayBuffer();
+      const pixels = new Uint8ClampedArray(rawBuf);
+      if (pixels.length >= rw * rh * 4) {
+        for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+        const img = new ImageData(pixels.subarray(0, rw * rh * 4), rw, rh);
+        ctx.putImageData(img, rx, ry);
+      }
     } else if (pktType === 2) {
-      try {
-        const blob = new Blob([payload], { type: "image/png" });
-        const bmp = await createImageBitmap(blob);
-        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-          canvas.width = bmp.width;
-          canvas.height = bmp.height;
-        }
-        ctx.drawImage(bmp, 0, 0);
-        bmp.close();
-      } catch (_e) {}
+      const blob = new Blob([payload], { type: "image/png" });
+      const bmp = await createImageBitmap(blob);
+      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+      }
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
     }
   }
 
-  // -- Lightweight Telemetry-Only Update (NEVER touches active video/iframe/forms!) --
   function applyTelemetry(t) {
     if (!t) return;
     $("m-total-rss").textContent = `${t.total_rss_mb ?? 0} MB`;
@@ -225,7 +240,6 @@
     if (heroStats) {
       heroStats.textContent = `${t.total_rss_mb ?? 0}MB RAM · ${disk.total_mb ?? 0}MB`;
     }
-    // Only refetch full state if server revision actually incremented (e.g., Muse ran CLI)
     if (state.data && t.state_rev && t.state_rev !== state.data.state_rev) {
       api("/api/state").then((r) => {
         if (r.ok) applyState(r.data);
@@ -239,7 +253,8 @@
       return `home|${d.unread_messages}|${(d.installed_apps || []).length}|${d.settings && d.settings.device_name}`;
     }
     if (app === "browser") {
-      return `browser|${d.browser_url}|${(d.bookmarks || []).map((b) => b.id).join(",")}`;
+      const rKey = state.readerData ? state.readerData.url : state.readerLoading ? "loading" : "iframe";
+      return `browser|${d.browser_url}|${rKey}|${state.showBmForm}|${(d.bookmarks || []).map((b) => b.id).join(",")}`;
     }
     if (app === "video") {
       return `video|${d.video_url}|${d.video_title}|${(d.media || []).map((m) => m.id).join(",")}`;
@@ -263,13 +278,17 @@
       return "calculator";
     }
     if (app === "settings") {
-      return `settings|${JSON.stringify(d.settings || {})}|${d.config && d.config.preferred_backend}`;
+      return `settings|${JSON.stringify(d.settings || {})}|${d.config && d.config.preferred_backend}|${d.config && d.config.vga_mode}|${d.config && d.config.disk_bus}`;
     }
     return app;
   }
 
   function applyState(data) {
     const prevApp = state.data ? state.data.active_app : null;
+    if (state.data && data.browser_url !== state.data.browser_url) {
+      state.readerData = null;
+      state.readerLoading = false;
+    }
     state.data = data;
     renderTopAndDeck(data);
     renderPhoneScreen(data, prevApp !== data.active_app);
@@ -315,8 +334,9 @@
       { label: caps.qemu_binary ? "QEMU 就绪" : "未装 QEMU", cls: caps.qemu_binary ? "yes" : "" },
       { label: caps.has_binder ? "Binder 支持" : "无 Binder", cls: caps.has_binder ? "yes" : "" },
       { label: caps.adb_binary ? "ADB 就绪" : "无 ADB", cls: caps.adb_binary ? "yes" : "" },
+      caps.atl_binary ? { label: "ATL 实验支持", cls: "yes" } : null,
       { label: caps.unprivileged_userns ? "受限容器 (零特权)" : caps.container_runtime, cls: caps.unprivileged_userns ? "warn" : "" },
-      caps.has_outbound_proxy ? { label: "代理/防火墙环境", cls: "warn" } : null,
+      caps.has_outbound_proxy ? { label: "代理/Sentinel", cls: "warn" } : null,
     ].filter(Boolean);
     $("probe-chips").innerHTML = chips
       .map((c) => `<span class="chip ${c.cls}">${esc(c.label)}</span>`)
@@ -352,9 +372,8 @@
 
     const sig = computeVirtualSig(d);
     if (!forceRender && sig === state.lastVirtualSig) {
-      return; // Skip DOM rebuild -> preserves playing video, iframe scroll, & typed input!
+      return;
     }
-    // Preserve draft input focus if staying on the same app
     const root = $("virtual-layer");
     const activeEl = document.activeElement;
     const isTypingInVirtual =
@@ -413,6 +432,20 @@
     ].join("");
   }
 
+  async function openReaderMode(targetUrl) {
+    state.readerLoading = true;
+    state.readerData = null;
+    renderPhoneScreen(state.data, true);
+    const r = await api(`/api/browser/reader?url=${encodeURIComponent(targetUrl)}`);
+    state.readerLoading = false;
+    if (r.ok && r.data.ok) {
+      state.readerData = r.data;
+    } else {
+      state.readerData = null;
+    }
+    renderPhoneScreen(state.data, true);
+  }
+
   function renderVirtualApp(d) {
     const root = $("virtual-layer");
     const app = d.active_app || "home";
@@ -469,13 +502,43 @@
     if (app === "browser") {
       const url = safeUrl(d.browser_url) || "https://en.m.wikipedia.org";
       const bms = d.bookmarks || [];
+      let contentHtml = `<iframe class="browser-frame" src="${esc(url)}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`;
+      if (state.readerLoading) {
+        contentHtml = `<div class="card"><div class="card-meta">正在以移动端阅读模式抓取页面...</div></div>`;
+      } else if (state.readerData) {
+        const rd = state.readerData;
+        contentHtml = `
+          <div class="card" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px">
+            <div class="card-title" style="font-size:15px">${esc(rd.title)}</div>
+            <div class="card-meta">${esc(rd.url)}</div>
+            ${(rd.blocks || [])
+              .map((b) =>
+                b.tag.startsWith("h")
+                  ? `<div style="font-weight:700;color:#bae6fd;margin-top:4px">${esc(b.text)}</div>`
+                  : `<div class="card-text">${esc(b.text)}</div>`
+              )
+              .join("")}
+            ${
+              (rd.links || []).length
+                ? `<div style="border-top:1px solid rgba(255,255,255,0.1);padding-top:6px;display:flex;flex-wrap:wrap;gap:5px">
+                    ${rd.links
+                      .slice(0, 12)
+                      .map((l) => `<button class="mini-btn" data-reader-link="${esc(l.url)}">${esc(l.text)}</button>`)
+                      .join("")}
+                  </div>`
+                : ""
+            }
+          </div>`;
+      }
+
       root.innerHTML = `
         <div class="vapp">
           <div class="vapp-header">
             <span class="vapp-title">移动浏览器</span>
-            <div style="display:flex;gap:5px">
+            <div style="display:flex;gap:4px">
+              <button class="mini-btn" id="br-reader">${state.readerData ? "网页原貌" : "阅读模式"}</button>
               <button class="mini-btn" id="br-add-bm">收藏</button>
-              <button class="mini-btn" id="br-popout">新标签打开</button>
+              <button class="mini-btn" id="br-popout">新标签</button>
             </div>
           </div>
           <div class="vapp-body">
@@ -483,6 +546,15 @@
               <input id="br-url" value="${esc(url)}" placeholder="输入移动网址 https://..." />
               <button class="mini-btn" type="submit">前往</button>
             </form>
+            ${
+              state.showBmForm
+                ? `<form class="inline-form card" id="bm-inline-form">
+                    <input id="bm-title-in" placeholder="书签名称" value="${esc(url.replace(/^https?:\/\//, "").slice(0, 18))}" required />
+                    <button class="primary-btn" type="submit" style="padding:5px 8px">保存</button>
+                    <button class="ghost-btn" type="button" id="bm-cancel" style="padding:5px 8px">取消</button>
+                  </form>`
+                : ""
+            }
             <div style="display:flex;gap:5px;flex-wrap:wrap">
               ${bms
                 .map(
@@ -493,27 +565,55 @@
                 )
                 .join("")}
             </div>
-            <iframe class="browser-frame" src="${esc(url)}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
-            <div class="card-meta">提示：若部分网站禁止内嵌预览，点击右上角「新标签打开」或切换到「真安卓引擎」观看。</div>
+            ${contentHtml}
+            <div class="card-meta">提示：若网站禁止内嵌预览，点右上角「阅读模式」或「新标签」观看。</div>
           </div>
         </div>`;
+
       $("br-form").onsubmit = (e) => {
         e.preventDefault();
         let u = $("br-url").value.trim();
         if (u && !/^https?:\/\//i.test(u)) u = "https://" + u;
+        state.readerData = null;
         api("/api/app/open", "POST", { app: "browser", url: u });
       };
-      $("br-add-bm").onclick = () => {
-        const u = $("br-url").value.trim() || url;
-        const title = prompt("书签名称：", u.replace(/^https?:\/\//, "").slice(0, 18));
-        if (title) api("/api/bookmarks", "POST", { title, url: u });
+      $("br-reader").onclick = () => {
+        if (state.readerData) {
+          state.readerData = null;
+          renderPhoneScreen(state.data, true);
+        } else {
+          openReaderMode($("br-url").value.trim() || url);
+        }
       };
+      $("br-add-bm").onclick = () => {
+        state.showBmForm = !state.showBmForm;
+        renderPhoneScreen(state.data, true);
+      };
+      if ($("bm-inline-form")) {
+        $("bm-inline-form").onsubmit = async (e) => {
+          e.preventDefault();
+          const title = $("bm-title-in").value.trim();
+          const target = $("br-url").value.trim() || url;
+          state.showBmForm = false;
+          if (title) await api("/api/bookmarks", "POST", { title, url: target });
+        };
+        $("bm-cancel").onclick = () => {
+          state.showBmForm = false;
+          renderPhoneScreen(state.data, true);
+        };
+      }
       $("br-popout").onclick = () => {
         const u = safeUrl($("br-url").value.trim() || url);
         if (u) window.open(u, "_blank", "noopener");
       };
       root.querySelectorAll("[data-bm-url]").forEach((b) => {
-        b.onclick = () => api("/api/app/open", "POST", { app: "browser", url: b.dataset.bmUrl });
+        b.onclick = () => {
+          state.readerData = null;
+          api("/api/app/open", "POST", { app: "browser", url: b.dataset.bmUrl });
+        };
+      });
+      root.querySelectorAll("[data-reader-link]").forEach((b) => {
+        b.onclick = () => openReaderMode(b.dataset.readerLink);
       });
       root.querySelectorAll("[data-del-bm]").forEach((b) => {
         b.onclick = () => api(`/api/bookmarks/${b.dataset.delBm}`, "DELETE");
@@ -528,7 +628,7 @@
         <div class="vapp">
           <div class="vapp-header">
             <span class="vapp-title">影院观看</span>
-            <span class="hint">流畅低耗 · 分块流式</span>
+            <span class="hint">流畅低耗 · 64KB流式</span>
           </div>
           <div class="vapp-body">
             <form class="inline-form" id="vid-form">
@@ -579,7 +679,7 @@
           <div class="vapp-body">
             <form class="card" id="note-form" style="display:flex;flex-direction:column;gap:6px">
               <input id="note-title" value="${esc(editing ? editing.title : "")}" placeholder="笔记标题" required />
-              <textarea id="note-body" placeholder="记录内容（Muse 也可通过 CLI/API 读写）">${esc(editing ? editing.body : "")}</textarea>
+              <textarea id="note-body" placeholder="记录内容（Muse 也可通过 CLI/MCP 读写）">${esc(editing ? editing.body : "")}</textarea>
               <div class="btn-row">
                 <button class="primary-btn" type="submit">${editing ? "更新笔记" : "保存笔记"}</button>
                 ${editing ? '<button class="ghost-btn" type="button" id="note-cancel-edit">取消</button>' : ""}
@@ -616,8 +716,8 @@
             body: $("note-body").value,
           });
         }
-        $("note-title").value = "";
-        $("note-body").value = "";
+        if ($("note-title")) $("note-title").value = "";
+        if ($("note-body")) $("note-body").value = "";
       };
       if ($("note-cancel-edit")) {
         $("note-cancel-edit").onclick = () => {
@@ -697,7 +797,7 @@
               <button class="primary-btn" type="submit">添加到媒体库</button>
             </form>
             <div class="card">
-              <div class="card-meta" style="margin-bottom:6px">或上传本地小图片/短视频：</div>
+              <div class="card-meta" style="margin-bottom:6px">或流式上传本地图片/视频（零内存膨胀）：</div>
               <input type="file" id="med-file" accept="image/*,video/*,audio/*" />
             </div>
             ${media
@@ -727,9 +827,12 @@
       $("med-file").onchange = async (e) => {
         const f = e.target.files && e.target.files[0];
         if (!f) return;
-        const b64 = await fileToBase64(f);
         const kind = f.type.startsWith("image/") ? "image" : f.type.startsWith("audio/") ? "audio" : "video";
-        await api("/api/media", "POST", { title: f.name, kind, filename: f.name, content_b64: b64 });
+        const r = await uploadBinary(
+          `/api/media?filename=${encodeURIComponent(f.name)}&title=${encodeURIComponent(f.name)}&kind=${kind}`,
+          f
+        );
+        if (r.ok) showToast(`已流式上传: ${f.name}`);
       };
       root.querySelectorAll("[data-watch]").forEach((b) => {
         b.onclick = () => api("/api/app/open", "POST", { app: "video", url: b.dataset.watch, title: b.dataset.title });
@@ -888,6 +991,23 @@
                 <option value="remote-adb" ${cfg.preferred_backend === "remote-adb" ? "selected" : ""}>远程 ADB 桥接</option>
                 <option value="demo-rfb" ${cfg.preferred_backend === "demo-rfb" ? "selected" : ""}>内置模拟真安卓流 (Demo)</option>
               </select>
+              <div class="inline-form">
+                <div style="flex:1">
+                  <label class="card-meta">QEMU 显卡</label>
+                  <select id="set-vga">
+                    <option value="virtio-vga" ${cfg.vga_mode === "virtio-vga" ? "selected" : ""}>virtio-vga (推荐)</option>
+                    <option value="std" ${cfg.vga_mode === "std" ? "selected" : ""}>std (VESA兼容)</option>
+                  </select>
+                </div>
+                <div style="flex:1">
+                  <label class="card-meta">磁盘总线</label>
+                  <select id="set-bus">
+                    <option value="virtio" ${cfg.disk_bus === "virtio" ? "selected" : ""}>virtio (最省)</option>
+                    <option value="ahci" ${cfg.disk_bus === "ahci" ? "selected" : ""}>ahci (SATA)</option>
+                    <option value="ide" ${cfg.disk_bus === "ide" ? "selected" : ""}>ide (旧镜像)</option>
+                  </select>
+                </div>
+              </div>
               <button class="primary-btn" id="btn-save-settings">保存设置</button>
             </div>
             <div class="card">
@@ -905,6 +1025,8 @@
           device_name: $("set-name").value,
           wallpaper: $("set-wall").value,
           preferred_backend: $("set-backend").value,
+          vga_mode: $("set-vga").value,
+          disk_bus: $("set-bus").value,
         }).then(() => showToast("手机设置已保存"));
       $("set-compact").onclick = async () => {
         const r = await api("/api/storage/compact", "POST", {});
@@ -917,28 +1039,24 @@
     }
   }
 
-  function fileToBase64(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const s = String(reader.result || "");
-        resolve(s.includes(",") ? s.split(",", 2)[1] : s);
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
-  }
-
-  // -- Real Android Canvas Pointer + Key Events --
+  // -- Real Android Canvas Pointer + Letterbox-Exact Coords + Wheel Swipe + Keys --
   function bindCanvasControls() {
     const canvas = $("android-canvas");
+
     function mapCoords(ev) {
       const rect = canvas.getBoundingClientRect();
-      if (!rect.width || !rect.height) return [0, 0];
-      const x = Math.round(((ev.clientX - rect.left) / rect.width) * canvas.width);
-      const y = Math.round(((ev.clientY - rect.top) / rect.height) * canvas.height);
+      if (!rect.width || !rect.height || !canvas.width || !canvas.height) return [0, 0];
+      // Account for object-fit: contain letterboxing so clicks stay pixel-accurate on ANY aspect ratio!
+      const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+      const renderedW = canvas.width * scale;
+      const renderedH = canvas.height * scale;
+      const offsetX = rect.left + (rect.width - renderedW) / 2;
+      const offsetY = rect.top + (rect.height - renderedH) / 2;
+      const x = Math.round(((ev.clientX - offsetX) / renderedW) * canvas.width);
+      const y = Math.round(((ev.clientY - offsetY) / renderedH) * canvas.height);
       return [Math.max(0, Math.min(canvas.width - 1, x)), Math.max(0, Math.min(canvas.height - 1, y))];
     }
+
     function sendPtr(ev, buttons) {
       const [x, y] = mapCoords(ev);
       if (state.wsReady && state.ws) {
@@ -947,6 +1065,7 @@
         api("/api/engine/tap", "POST", { x, y });
       }
     }
+
     canvas.addEventListener("pointerdown", (ev) => {
       canvas.focus();
       try { canvas.setPointerCapture(ev.pointerId); } catch (_e) {}
@@ -957,11 +1076,33 @@
       if (!state.pointerDown) return;
       sendPtr(ev, 1);
     });
-    canvas.addEventListener("pointerup", (ev) => {
+    const releasePtr = (ev) => {
       if (!state.pointerDown) return;
       state.pointerDown = false;
       sendPtr(ev, 0);
-    });
+    };
+    canvas.addEventListener("pointerup", releasePtr);
+    canvas.addEventListener("pointercancel", releasePtr);
+    canvas.addEventListener("blur", () => { state.pointerDown = false; });
+
+    // Translate mouse wheel into throttled Android vertical swipe
+    canvas.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const now = Date.now();
+      if (now - state.lastWheelTs < 260) return;
+      state.lastWheelTs = now;
+      const cx = Math.round(canvas.width / 2);
+      const cy = Math.round(canvas.height / 2);
+      const delta = Math.round(canvas.height * 0.22);
+      const y1 = ev.deltaY > 0 ? Math.min(canvas.height - 20, cy + delta) : Math.max(20, cy - delta);
+      const y2 = ev.deltaY > 0 ? Math.max(20, cy - delta) : Math.min(canvas.height - 20, cy + delta);
+      if (state.wsReady && state.ws) {
+        state.ws.send(JSON.stringify({ type: "swipe", x1: cx, y1, x2: cx, y2, duration_ms: 180 }));
+      } else {
+        api("/api/engine/swipe", "POST", { x1: cx, y1, x2: cx, y2, duration_ms: 180 });
+      }
+    }, { passive: false });
+
     canvas.addEventListener("keydown", (ev) => {
       ev.preventDefault();
       if (state.wsReady && state.ws) {
@@ -1015,9 +1156,14 @@
     $("btn-eng-wake").onclick = () => api("/api/engine/wake", "POST", {});
     $("btn-eng-stop").onclick = () => api("/api/engine/stop", "POST", {});
 
-    $("btn-adb-text").onclick = () => {
-      const txt = prompt("输入要发送到真安卓的文本：");
-      if (txt) api("/api/engine/text", "POST", { text: txt });
+    $("adb-text-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const inp = $("adb-text-input");
+      const txt = inp.value;
+      if (!txt) return;
+      inp.value = "";
+      const r = await api("/api/engine/text", "POST", { text: txt });
+      if (r.ok) showToast("已发送文本到真安卓");
     };
     $("btn-engine-shot").onclick = () => window.open("/api/engine/screen.png", "_blank");
 
@@ -1057,13 +1203,11 @@
     $("btn-upload-apk").onclick = async () => {
       const f = $("input-apk-file").files && $("input-apk-file").files[0];
       if (!f) return showToast("请先选择一个 .apk 文件");
-      const b64 = await fileToBase64(f);
-      const r = await api("/api/apps/apk", "POST", { filename: f.name, content_b64: b64 });
-      if (r.ok) showToast((r.data.adb && r.data.adb.message) || "APK 已上传");
+      const r = await uploadBinary(`/api/apps/apk?filename=${encodeURIComponent(f.name)}`, f);
+      if (r.ok) showToast((r.data.adb && r.data.adb.message) || "APK 已流式上传");
     };
   }
 
-  // Live clock tick
   setInterval(() => {
     const t = fmtTime();
     $("sb-time").textContent = t;
@@ -1071,7 +1215,6 @@
     if (hc) hc.textContent = t;
   }, 5000);
 
-  // Lightweight telemetry poll (NEVER destroys playing video, iframe, or form inputs!)
   setInterval(async () => {
     const r = await api("/api/telemetry");
     if (r.ok) applyTelemetry(r.data);

@@ -112,6 +112,32 @@ class DemoAndroidRFBServer:
 
         self._dirty = True
 
+    def get_ui_nodes(self) -> List[dict]:
+        """Expose the 9 interactive demo tiles as semantic @e1..@e9 accessibility nodes."""
+        labels = [
+            "Play Store", "Chrome", "YouTube",
+            "Notes", "Messages", "Gallery",
+            "Files", "Clock", "Settings",
+        ]
+        nodes = []
+        for idx, (tx, ty, tw, th, _color) in enumerate(self._tiles):
+            nodes.append(
+                {
+                    "ref": f"@e{idx + 1}",
+                    "text": labels[idx] if idx < len(labels) else f"App {idx + 1}",
+                    "desc": f"Demo Android App {idx + 1}",
+                    "id": f"tile_{idx + 1}",
+                    "cls": "DemoAppTile",
+                    "bounds": [tx, ty, tx + tw, ty + th],
+                    "cx": tx + tw // 2,
+                    "cy": ty + th // 2,
+                    "clickable": True,
+                    "scrollable": False,
+                    "editable": False,
+                }
+            )
+        return nodes
+
     def _draw_touch_ripple(self, px: int, py: int) -> None:
         # Check if an app tile was tapped and highlight it
         for idx, (tx, ty, tw, th, color) in enumerate(self._tiles):

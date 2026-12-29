@@ -44,14 +44,14 @@ if [[ "${WITH_QEMU}" == "1" ]]; then
   echo "[MuseDroid] Installing ultra-stripped QEMU & ADB (skipping desktop/GUI bloat)..."
   ARCH="$(uname -m)"
   if command -v apt-get >/dev/null 2>&1; then
-    QEMU_PKG="qemu-system-x86"
+    QEMU_PKGS=("qemu-system-x86")
     if [[ "${ARCH}" == "aarch64" || "${ARCH}" == "arm64" ]]; then
-      QEMU_PKG="qemu-system-arm"
+      QEMU_PKGS=("qemu-system-arm" "qemu-efi-aarch64")
     fi
     SUDO=""
     [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1 && SUDO="sudo"
     if ! ${SUDO} apt-get update -qq || \
-       ! ${SUDO} apt-get install -y --no-install-recommends "${QEMU_PKG}" qemu-utils adb; then
+       ! ${SUDO} apt-get install -y --no-install-recommends "${QEMU_PKGS[@]}" qemu-utils adb; then
       echo "[MuseDroid] WARNING: apt-get failed (restricted container or firewall). Virtual phone & remote-adb modes still work!" >&2
     else
       ${SUDO} apt-get clean || true

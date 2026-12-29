@@ -163,10 +163,9 @@ class PhoneStorage:
 
             starter_bookmarks = [
                 ("Wikipedia 移动版", "https://en.m.wikipedia.org", "book", "知识"),
-                ("Bilibili 移动版", "https://m.bilibili.com", "play", "影音"),
-                ("YouTube 移动版", "https://m.youtube.com", "play", "影音"),
-                ("Hacker News", "https://news.ycombinator.com", "news", "资讯"),
                 ("OpenStreetMap", "https://www.openstreetmap.org", "map", "工具"),
+                ("Bilibili (建议阅读模式)", "https://m.bilibili.com", "play", "影音"),
+                ("Hacker News (阅读模式)", "https://news.ycombinator.com", "news", "资讯"),
             ]
             cur.executemany(
                 """

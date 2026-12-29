@@ -33,6 +33,8 @@ class HostCapabilities:
     qemu_binary: Optional[str]
     qemu_img_binary: Optional[str]
     adb_binary: Optional[str]
+    atl_binary: Optional[str]
+    arm64_uefi_firmware: Optional[str]
     has_zram: bool
     recommended_backend: str
     available_backends: List[str]
@@ -50,14 +52,11 @@ def _read_text(path: str) -> str:
 
 
 def _linux_cgroup_mem_limit_mb() -> int:
-    """Detect container cgroup v2 or v1 memory limit in MB (0 if unlimited/unavailable)."""
-    # cgroup v2
     v2 = _read_text("/sys/fs/cgroup/memory.max")
     if v2.isdigit():
         val = int(v2)
         if 0 < val < (1 << 50):
             return val // (1024 * 1024)
-    # cgroup v1
     v1 = _read_text("/sys/fs/cgroup/memory/memory.limit_in_bytes")
     if v1.isdigit():
         val = int(v1)
@@ -124,7 +123,6 @@ def _detect_container() -> tuple[bool, str, bool]:
                 runtime = token
                 break
 
-    # Detect user-namespace mapping (e.g. Meta Muse Secure VM maps UID 0 -> 131072+)
     uid_map = _read_text("/proc/self/uid_map")
     for line in uid_map.splitlines():
         parts = line.split()
@@ -184,6 +182,18 @@ def _find_qemu_binary(arch: str) -> Optional[str]:
     return None
 
 
+def find_arm64_uefi_firmware() -> Optional[str]:
+    for candidate in (
+        "/usr/share/AAVMF/AAVMF_CODE.fd",
+        "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
+        "/usr/share/edk2/aarch64/QEMU_EFI.fd",
+        "/usr/share/edk2-armvirt/aarch64/QEMU_EFI.fd",
+    ):
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
 def probe_host(base_path: Path | None = None) -> HostCapabilities:
     os_name = platform.system()
     arch = platform.machine() or "unknown"
@@ -218,7 +228,6 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
         Path("/dev/ashmem").exists() or Path("/dev/shm").exists()
     )
 
-    # Skip slow docker/podman info check inside unprivileged userns without binder
     docker_bin = shutil.which("docker")
     podman_bin = shutil.which("podman")
     has_docker = bool(
@@ -231,6 +240,8 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
     qemu_binary = _find_qemu_binary(arch)
     qemu_img_binary = shutil.which("qemu-img")
     adb_binary = shutil.which("adb")
+    atl_binary = shutil.which("android-translation-layer")
+    arm64_uefi_firmware = find_arm64_uefi_firmware() if os_name == "Linux" else None
 
     has_zram = os_name == "Linux" and (
         Path("/sys/block/zram0").exists() or "zram" in _read_text("/proc/swaps")
@@ -247,6 +258,8 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
         available_backends.append("qemu-tcg")
     if adb_binary:
         available_backends.append("remote-adb")
+    if atl_binary:
+        available_backends.append("atl")
 
     if "qemu-kvm" in available_backends:
         recommended = "qemu-kvm"
@@ -259,12 +272,10 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
         if unprivileged_userns or container_runtime == "systemd-nspawn":
             notes.append(
                 f"检测到受限容器环境（{container_runtime}），无 /dev/kvm 与内核 binder；"
-                "真安卓引擎将使用免特权纯用户态 QEMU TCG + 闲置自动冻结，日常流畅使用推荐虚拟手机模式。"
+                "真安卓引擎将使用免特权纯用户态 QEMU TCG（Westmere + free-page-reporting + 闲置冻结），日常流畅使用推荐虚拟手机模式。"
             )
         else:
-            notes.append(
-                "未检测到 /dev/kvm，真安卓引擎将自动降级为纯用户态 QEMU TCG 软件模拟模式。"
-            )
+            notes.append("未检测到 /dev/kvm，真安卓引擎将自动降级为纯用户态 QEMU TCG 软件模拟模式。")
     elif "remote-adb" in available_backends:
         recommended = "remote-adb"
         notes.append("未安装 QEMU，但检测到 adb，可采用远程真安卓极轻桥接模式（<20MB 内存）。")
@@ -277,7 +288,11 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
     if unprivileged_userns:
         notes.append("已识别 User Namespace 映射（如 Meta Muse Secure VM），所有组件均以零特权用户态运行。")
     if has_outbound_proxy:
-        notes.append("检测到代理/防火墙环境变量（如 Muse Sentinel），本软件前端 100% 离线零外部 CDN 依赖。")
+        notes.append("检测到代理/防火墙环境变量（如 Muse Sentinel），已自动绕过本机代理并启用客机代理中继。")
+    if atl_binary:
+        notes.append("检测到实验性 Android Translation Layer (ATL)，可用于无虚拟机运行部分开源轻量 .apk。")
+    if qemu_binary and "aarch64" in qemu_binary and not arm64_uefi_firmware:
+        notes.append("提示：ARM64 QEMU 缺少 AAVMF/QEMU_EFI 固件，建议安装 qemu-efi-aarch64。")
 
     return HostCapabilities(
         os_name=os_name,
@@ -300,6 +315,8 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
         qemu_binary=qemu_binary,
         qemu_img_binary=qemu_img_binary,
         adb_binary=adb_binary,
+        atl_binary=atl_binary,
+        arm64_uefi_firmware=arm64_uefi_firmware,
         has_zram=has_zram,
         recommended_backend=recommended,
         available_backends=available_backends,
@@ -308,7 +325,6 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
 
 
 def get_process_rss_mb(pid: Optional[int] = None) -> float:
-    """Return RSS memory in MB for a given PID (default: current process)."""
     target_pid = pid or os.getpid()
     if platform.system() == "Linux":
         status = _read_text(f"/proc/{target_pid}/status")
@@ -336,15 +352,9 @@ def get_process_rss_mb(pid: Optional[int] = None) -> float:
                     ("PeakPagefileUsage", ctypes.c_size_t),
                 ]
 
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            PROCESS_VM_READ = 0x0010
             k32 = ctypes.windll.kernel32
             psapi = ctypes.windll.psapi
-            handle = k32.OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                False,
-                target_pid,
-            )
+            handle = k32.OpenProcess(0x1010, False, target_pid)
             if handle:
                 try:
                     counters = PROCESS_MEMORY_COUNTERS()
@@ -361,7 +371,6 @@ def get_process_rss_mb(pid: Optional[int] = None) -> float:
 
 
 def get_dir_size_mb(path: Path) -> float:
-    """Return actual disk usage in MB for a directory."""
     if not path.exists():
         return 0.0
     total = 0
