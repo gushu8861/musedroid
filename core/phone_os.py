@@ -37,16 +37,35 @@ def _safe_filename(name: str, fallback: str = "file.bin") -> str:
     return cleaned[:96] or fallback
 
 
+def sanitize_url(url: str, allow_relative_media: bool = False) -> str:
+    """Allow only safe http(s) URLs (and optionally /media/*) to prevent javascript:/data: XSS."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if allow_relative_media and raw.startswith("/media/"):
+        return raw
+    lower = raw.lower()
+    if lower.startswith(("http://", "https://")):
+        return raw
+    # Reject dangerous schemes explicitly
+    if ":" in raw.split("/", 1)[0]:
+        raise ValueError(f"Unsupported URL scheme: {raw[:40]}")
+    return "https://" + raw
+
+
 class PhoneController:
     """Unified state machine coordinating the Virtual Phone OS and Real Android Micro-Engine."""
 
     def __init__(self, config: MuseDroidConfig) -> None:
         self.config = config
         self.storage = PhoneStorage(config.db_path)
-        self.engine = AndroidMicroEngine(config)
+        self.engine = AndroidMicroEngine(
+            config, on_state_change=lambda reason: self._notify_state(reason)
+        )
         self._lock = threading.RLock()
         self._event_listeners: List[EventCallback] = []
         self._started_at = time.time()
+        self._state_rev = 1
 
         settings = self.storage.get_settings()
         self.active_mode: str = settings.get("active_mode", "virtual")
@@ -81,13 +100,15 @@ class PhoneController:
                 pass
 
     def _notify_state(self, reason: str = "update") -> None:
+        with self._lock:
+            self._state_rev += 1
         self.emit("state", {"reason": reason, "state": self.get_full_state()})
 
     def push_toast(self, text: str, level: str = "info") -> None:
         self.toast_message = {"text": text, "level": level, "ts": time.time()}
         self.emit("toast", self.toast_message)
 
-    # -- Telemetry & snapshot --
+    # -- Telemetry & snapshots --
     def get_telemetry(self) -> Dict[str, Any]:
         daemon_rss = get_process_rss_mb()
         eng = self.engine.status()
@@ -100,7 +121,43 @@ class PhoneController:
             "uptime_sec": round(time.time() - self._started_at, 1),
             "host_ram_total_mb": self.engine.caps.ram_total_mb,
             "host_ram_available_mb": self.engine.caps.ram_available_mb,
+            "cgroup_ram_limit_mb": self.engine.caps.cgroup_ram_limit_mb,
             "host_disk_free_mb": self.engine.caps.disk_free_mb,
+            "engine_state": eng["state"],
+            "engine_idle_sec": eng["idle_sec"],
+            "engine_idle_freeze_sec": eng["idle_freeze_sec"],
+            "engine_freeze_count": eng["freeze_count"],
+            "state_rev": self._state_rev,
+        }
+
+    def get_muse_brief(self) -> Dict[str, Any]:
+        """Compact, low-token summary crafted specifically for Meta Muse AI agent context."""
+        eng = self.engine.status()
+        tel = self.get_telemetry()
+        notes = self.storage.list_notes()
+        msgs = self.storage.list_messages()
+        unread = [m for m in msgs if not m["is_read"]]
+        return {
+            "mode": self.active_mode,
+            "active_app": self.active_app,
+            "browser_url": self.browser_url if self.active_app == "browser" else "",
+            "video_url": self.video_url if self.active_app == "video" else "",
+            "ram_mb": tel["total_rss_mb"],
+            "disk_mb": tel["disk"]["total_mb"],
+            "engine": {
+                "state": eng["state"],
+                "backend": eng["active_backend"] or eng["resolved_backend"],
+                "rfb_connected": eng["rfb_connected"],
+                "size": eng["rfb_size"],
+            },
+            "unread_count": len(unread),
+            "latest_messages": [
+                {"sender": m["sender"], "body": m["body"][:120]} for m in msgs[-3:]
+            ],
+            "notes_count": len(notes),
+            "recent_notes": [
+                {"id": n["id"], "title": n["title"]} for n in notes[:3]
+            ],
         }
 
     def get_full_state(self) -> Dict[str, Any]:
@@ -109,6 +166,7 @@ class PhoneController:
         unread = sum(1 for m in messages if not m["is_read"])
         return {
             "version": __version__,
+            "state_rev": self._state_rev,
             "mode": self.active_mode,
             "active_app": self.active_app,
             "browser_url": self.browser_url,
@@ -155,6 +213,9 @@ class PhoneController:
         title: Optional[str] = None,
         actor: str = "user",
     ) -> Dict[str, Any]:
+        safe_url = ""
+        if url:
+            safe_url = sanitize_url(url, allow_relative_media=(app_id == "video"))
         with self._lock:
             self.active_app = app_id or "home"
             if app_id == "android-engine":
@@ -162,15 +223,15 @@ class PhoneController:
                 self.engine.touch_activity(auto_wake=True)
             else:
                 self.active_mode = "virtual"
-            if app_id == "browser" and url:
-                self.browser_url = url.strip()
-            if app_id == "video" and url:
-                self.video_url = url.strip()
-                self.video_title = (title or url).strip()
+            if app_id == "browser" and safe_url:
+                self.browser_url = safe_url
+            if app_id == "video" and safe_url:
+                self.video_url = safe_url
+                self.video_title = (title or safe_url).strip()
             self.storage.set_setting("active_mode", self.active_mode)
             self.storage.set_setting("active_app", self.active_app)
             self.storage.log_activity(
-                actor, "open_app", {"app": self.active_app, "url": url or ""}
+                actor, "open_app", {"app": self.active_app, "url": safe_url}
             )
         self._notify_state("open_app")
         return {
@@ -246,7 +307,8 @@ class PhoneController:
         return item
 
     def add_bookmark(self, title: str, url: str, icon: str = "globe", category: str = "web") -> Dict[str, Any]:
-        item = self.storage.add_bookmark(title, url, icon, category)
+        safe_url = sanitize_url(url)
+        item = self.storage.add_bookmark(title, safe_url, icon, category)
         self._notify_state("bookmarks")
         return item
 
@@ -266,7 +328,7 @@ class PhoneController:
         actor: str = "user",
     ) -> Dict[str, Any]:
         if content_b64 and filename:
-            raw = base64.b64decode(content_b64)
+            raw = base64.b64decode(content_b64, validate=True)
             safe_name = f"{int(time.time())}_{_safe_filename(filename, 'media.bin')}"
             target = self.config.media_dir / safe_name
             target.write_bytes(raw)
@@ -274,7 +336,8 @@ class PhoneController:
                 title or filename, kind, "local", f"/media/{safe_name}", len(raw)
             )
         elif url:
-            item = self.storage.add_media(title or url, kind, "url", url.strip(), 0)
+            safe_url = sanitize_url(url, allow_relative_media=True)
+            item = self.storage.add_media(title or safe_url, kind, "url", safe_url, 0)
         else:
             raise ValueError("Provide either url or (filename + content_b64)")
         self.storage.log_activity(actor, "add_media", item["title"])
@@ -314,9 +377,10 @@ class PhoneController:
         return ok
 
     def install_pwa(self, name: str, url: str, icon: str = "app") -> Dict[str, Any]:
+        safe_url = sanitize_url(url)
         slug = re.sub(r"[^a-z0-9]+", ".", name.lower()).strip(".") or str(int(time.time()))
         pkg_id = f"pwa.{slug}"
-        app = self.storage.register_app(pkg_id, name, "pwa", url.strip(), icon, 0)
+        app = self.storage.register_app(pkg_id, name, "pwa", safe_url, icon, 0)
         self._notify_state("apps")
         return app
 
@@ -342,10 +406,19 @@ class PhoneController:
         return {"ok": True, "app": app, "adb": adb_result}
 
     def remove_app(self, pkg_id: str) -> bool:
-        ok = self.storage.remove_app(pkg_id)
-        if ok:
-            self._notify_state("apps")
-        return ok
+        removed = self.storage.remove_app(pkg_id)
+        if not removed:
+            return False
+        # Clean up stored .apk file on disk so storage never leaks!
+        if removed.get("kind") == "apk" and removed.get("launch_target"):
+            try:
+                apk_path = Path(removed["launch_target"]).resolve()
+                if apk_path.parent == self.config.apks_dir.resolve() and apk_path.exists():
+                    apk_path.unlink()
+            except OSError:
+                pass
+        self._notify_state("apps")
+        return True
 
     # -- Storage & memory optimization --
     def optimize_all(self, actor: str = "user") -> Dict[str, Any]:

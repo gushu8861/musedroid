@@ -34,18 +34,22 @@ MuseDroid 通过双模架构同时解决「极小占用」「流畅观看」与�
 
 ## 快速部署（Meta Muse Linux 云端电脑）
 
-### 1. 零特权极速安装（~240 KB 磁盘，立即启用虚拟手机模式）
+### 1. 零特权极速安装（~260 KB 磁盘，立即启用虚拟手机模式）
 ```bash
 git clone https://github.com/gushu8861/musedroid.git
 cd musedroid
 bash install.sh --minimal
-musedroid serve --profile ultra_micro
+musedroid serve --daemon --profile ultra_micro
 ```
+> 若希望零镜像立即体验「真安卓实时画面推流与触控反馈」，可直接启动内置模拟真安卓流：
+> ```bash
+> musedroid serve --daemon --demo
+> ```
 > 若云端环境未安装 `git`，也可以直接一行下载并解压：
 > ```bash
 > curl -L https://github.com/gushu8861/musedroid/archive/refs/heads/main.tar.gz | tar -xz && cd musedroid-main && bash install.sh --minimal
 > ```
-在 Muse 自带的 Chromium 浏览器中打开 **`http://127.0.0.1:8765`** 即可观看与使用！
+在 Muse 自带的 Chromium 浏览器中打开 **`http://127.0.0.1:8765`** 即可观看与使用！随时可用 `musedroid stop` 优雅停止后台服务。
 
 ### 2. 启用本地真安卓 `.apk` 微缩引擎（可选）
 ```bash
@@ -69,14 +73,19 @@ musedroid serve --profile ultra_micro
 可以将 [scripts/muse_skill_prompt.md](scripts/muse_skill_prompt.md) 的内容直接发给 Muse，让它学会操作自己的手机：
 
 ```bash
-musedroid probe                                 # 探测 Linux 容器/KVM/Binder/QEMU 能力
+musedroid serve --daemon --profile ultra_micro  # 后台守护启动（适配 Muse 临时 Shell，不卡终端）
+musedroid stop                                  # 优雅停止后台守护进程
+musedroid probe                                 # 探测 Linux 容器/KVM/Binder/QEMU/Cgroup 内存限制
+musedroid brief                                 # 极简低 Token 状态摘要（专为 Muse AI 省上下文）
 musedroid status                                # 查看内存、磁盘与手机状态
+musedroid logs                                  # 查看 QEMU / 守护进程最近日志
 musedroid mode virtual | android                # 切换轻量虚拟手机 / 真安卓引擎
 musedroid open browser --target-url https://... # 打开移动浏览器访问网页
-musedroid open video --target-url https://...   # 打开影院观看视频
+musedroid open video --target-url https://...   # 打开影院观看视频（64KB 分块流式推流）
 musedroid note add "标题" "正文"                 # 写备忘录
 musedroid msg send "你好！" --sender Muse        # 在手机里发消息/写日记
-musedroid engine start | freeze | wake | stop   # 启停/冻结/唤醒真安卓引擎
+musedroid engine start [--backend demo-rfb]     # 启动真安卓或内置模拟真安卓流
+musedroid engine freeze | wake | stop           # 冻结(先气球缩容再停vCPU)/唤醒/停止
 musedroid tap 180 320                           # 点击真安卓屏幕坐标
 musedroid swipe 180 500 180 150                 # 滑动真安卓屏幕
 musedroid key home                              # 发送安卓按键 (home/back/recent/enter)

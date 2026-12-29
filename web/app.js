@@ -3,11 +3,13 @@
 
   const state = {
     data: null,
+    lastVirtualSig: "",
     ws: null,
     wsReady: false,
     calcExpr: "0",
     pointerDown: false,
     toastTimer: null,
+    editingNoteId: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -18,6 +20,14 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function safeUrl(raw, allowMedia = false) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    if (allowMedia && s.startsWith("/media/")) return s;
+    if (/^https?:\/\//i.test(s)) return s;
+    return "";
   }
 
   function showToast(text) {
@@ -47,7 +57,52 @@
     return d.toTimeString().slice(0, 5);
   }
 
-  // Inline SVG icons (zero external dependencies)
+  // CSP-safe recursive-descent math evaluator (zero eval / Function)
+  function evalMathExpr(expr) {
+    const tokens = expr.match(/\d+(?:\.\d+)?|[+\-*/()]/g);
+    if (!tokens || tokens.join("") !== expr.replace(/\s+/g, "")) {
+      throw new Error("Invalid expression");
+    }
+    let pos = 0;
+    function peek() { return tokens[pos]; }
+    function next() { return tokens[pos++]; }
+    function parseExpr() {
+      let left = parseTerm();
+      while (peek() === "+" || peek() === "-") {
+        const op = next();
+        const right = parseTerm();
+        left = op === "+" ? left + right : left - right;
+      }
+      return left;
+    }
+    function parseTerm() {
+      let left = parseFactor();
+      while (peek() === "*" || peek() === "/") {
+        const op = next();
+        const right = parseFactor();
+        if (op === "/" && right === 0) throw new Error("Div0");
+        left = op === "*" ? left * right : left / right;
+      }
+      return left;
+    }
+    function parseFactor() {
+      if (peek() === "-") { next(); return -parseFactor(); }
+      if (peek() === "+") { next(); return parseFactor(); }
+      if (peek() === "(") {
+        next();
+        const val = parseExpr();
+        if (next() !== ")") throw new Error("Paren");
+        return val;
+      }
+      const tok = next();
+      if (tok === undefined || Number.isNaN(Number(tok))) throw new Error("Num");
+      return Number(tok);
+    }
+    const result = parseExpr();
+    if (pos !== tokens.length || !Number.isFinite(result)) throw new Error("EOF");
+    return String(Number(result.toPrecision(12)));
+  }
+
   function iconSvg(kind) {
     const map = {
       android: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="9" width="14" height="10" rx="3"/><path d="M8 9a4 4 0 0 1 8 0M7 5l2 2M17 5l-2 2"/></svg>',
@@ -124,34 +179,100 @@
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    if (pktType === 1 && typeof DecompressionStream !== "undefined") {
-      // zlib-compressed RGBX dirty rectangle
-      const ds = new DecompressionStream("deflate");
-      const rawBuf = await new Response(new Blob([payload]).stream().pipeThrough(ds)).arrayBuffer();
-      const pixels = new Uint8ClampedArray(rawBuf);
-      if (pixels.length >= rw * rh * 4) {
-        for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
-        const img = new ImageData(pixels.subarray(0, rw * rh * 4), rw, rh);
-        ctx.putImageData(img, rx, ry);
-      }
+    if (pktType === 1 && rw > 0 && rh > 0 && typeof DecompressionStream !== "undefined") {
+      try {
+        const ds = new DecompressionStream("deflate");
+        const rawBuf = await new Response(new Blob([payload]).stream().pipeThrough(ds)).arrayBuffer();
+        const pixels = new Uint8ClampedArray(rawBuf);
+        if (pixels.length >= rw * rh * 4) {
+          for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+          const img = new ImageData(pixels.subarray(0, rw * rh * 4), rw, rh);
+          ctx.putImageData(img, rx, ry);
+        }
+      } catch (_e) {}
     } else if (pktType === 2) {
-      // Full PNG frame (ADB fallback)
-      const blob = new Blob([payload], { type: "image/png" });
-      const bmp = await createImageBitmap(blob);
-      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-        canvas.width = bmp.width;
-        canvas.height = bmp.height;
-      }
-      ctx.drawImage(bmp, 0, 0);
-      bmp.close();
+      try {
+        const blob = new Blob([payload], { type: "image/png" });
+        const bmp = await createImageBitmap(blob);
+        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+          canvas.width = bmp.width;
+          canvas.height = bmp.height;
+        }
+        ctx.drawImage(bmp, 0, 0);
+        bmp.close();
+      } catch (_e) {}
     }
   }
 
-  // -- Render State --
+  // -- Lightweight Telemetry-Only Update (NEVER touches active video/iframe/forms!) --
+  function applyTelemetry(t) {
+    if (!t) return;
+    $("m-total-rss").textContent = `${t.total_rss_mb ?? 0} MB`;
+    $("m-rss-break").textContent = `守护 ${t.daemon_rss_mb ?? 0}M · 安卓 ${t.guest_rss_mb ?? 0}M`;
+    const disk = t.disk || {};
+    $("m-disk-total").textContent = `${disk.total_mb ?? 0} MB`;
+    $("m-disk-break").textContent = `镜像 ${disk.images_mb ?? 0}M · 数据 ${disk.data_mb ?? 0}M`;
+    if (t.engine_state) {
+      $("m-engine-state").textContent = String(t.engine_state).toUpperCase();
+      $("m-engine-idle").textContent =
+        t.engine_state === "running"
+          ? `闲置 ${t.engine_idle_sec}s / ${t.engine_idle_freeze_sec}s 自动冻结`
+          : t.engine_state === "frozen"
+          ? `已冻结 (累计 ${t.engine_freeze_count} 次) · 0% CPU`
+          : "未唤醒 (0% CPU)";
+    }
+    const heroStats = $("hero-stats");
+    if (heroStats) {
+      heroStats.textContent = `${t.total_rss_mb ?? 0}MB RAM · ${disk.total_mb ?? 0}MB`;
+    }
+    // Only refetch full state if server revision actually incremented (e.g., Muse ran CLI)
+    if (state.data && t.state_rev && t.state_rev !== state.data.state_rev) {
+      api("/api/state").then((r) => {
+        if (r.ok) applyState(r.data);
+      });
+    }
+  }
+
+  function computeVirtualSig(d) {
+    const app = d.active_app || "home";
+    if (app === "home") {
+      return `home|${d.unread_messages}|${(d.installed_apps || []).length}|${d.settings && d.settings.device_name}`;
+    }
+    if (app === "browser") {
+      return `browser|${d.browser_url}|${(d.bookmarks || []).map((b) => b.id).join(",")}`;
+    }
+    if (app === "video") {
+      return `video|${d.video_url}|${d.video_title}|${(d.media || []).map((m) => m.id).join(",")}`;
+    }
+    if (app === "notes") {
+      return `notes|${state.editingNoteId}|${JSON.stringify(d.notes || [])}`;
+    }
+    if (app === "messages") {
+      return `messages|${(d.messages || []).length}|${d.unread_messages}`;
+    }
+    if (app === "gallery") {
+      return `gallery|${(d.media || []).map((m) => m.id).join(",")}`;
+    }
+    if (app === "apps") {
+      return `apps|${(d.installed_apps || []).map((a) => a.pkg_id).join(",")}`;
+    }
+    if (app === "clock") {
+      return `clock|${JSON.stringify(d.alarms || [])}`;
+    }
+    if (app === "calculator") {
+      return "calculator";
+    }
+    if (app === "settings") {
+      return `settings|${JSON.stringify(d.settings || {})}|${d.config && d.config.preferred_backend}`;
+    }
+    return app;
+  }
+
   function applyState(data) {
+    const prevApp = state.data ? state.data.active_app : null;
     state.data = data;
     renderTopAndDeck(data);
-    renderPhoneScreen(data);
+    renderPhoneScreen(data, prevApp !== data.active_app);
   }
 
   function renderTopAndDeck(d) {
@@ -169,19 +290,13 @@
         : `VIRTUAL · ${Math.round(t.daemon_rss_mb || 0)}MB`;
     $("phone-screen").dataset.wallpaper = (d.settings && d.settings.wallpaper) || "aurora-night";
 
-    $("m-total-rss").textContent = `${t.total_rss_mb ?? 0} MB`;
-    $("m-rss-break").textContent = `守护 ${t.daemon_rss_mb ?? 0}M · 安卓 ${t.guest_rss_mb ?? 0}M`;
-    const disk = t.disk || {};
-    $("m-disk-total").textContent = `${disk.total_mb ?? 0} MB`;
-    $("m-disk-break").textContent = `镜像 ${disk.images_mb ?? 0}M · 数据 ${disk.data_mb ?? 0}M`;
-
-    $("m-engine-state").textContent = String(eng.state || "stopped").toUpperCase();
-    $("m-engine-idle").textContent =
-      eng.state === "running"
-        ? `闲置 ${eng.idle_sec}s / ${eng.idle_freeze_sec}s 自动冻结`
-        : eng.state === "frozen"
-        ? `已冻结 (累计 ${eng.freeze_count} 次) · 0% CPU`
-        : "未唤醒 (0% CPU)";
+    applyTelemetry({
+      ...t,
+      engine_state: eng.state,
+      engine_idle_sec: eng.idle_sec,
+      engine_idle_freeze_sec: eng.idle_freeze_sec,
+      engine_freeze_count: eng.freeze_count,
+    });
 
     $("m-backend").textContent = eng.active_backend || caps.recommended_backend || "virtual";
     $("m-env-tag").textContent = `${caps.os_name || "?"} · ${caps.container_runtime || "host"}`;
@@ -195,20 +310,19 @@
       adbInput.value = d.config.remote_adb_target;
     }
 
-    // Capability chips
     const chips = [
       { label: caps.kvm_accessible ? "KVM 加速" : "无 KVM", cls: caps.kvm_accessible ? "yes" : "warn" },
       { label: caps.qemu_binary ? "QEMU 就绪" : "未装 QEMU", cls: caps.qemu_binary ? "yes" : "" },
       { label: caps.has_binder ? "Binder 支持" : "无 Binder", cls: caps.has_binder ? "yes" : "" },
       { label: caps.adb_binary ? "ADB 就绪" : "无 ADB", cls: caps.adb_binary ? "yes" : "" },
       { label: caps.unprivileged_userns ? "受限容器 (零特权)" : caps.container_runtime, cls: caps.unprivileged_userns ? "warn" : "" },
-    ];
+      caps.has_outbound_proxy ? { label: "代理/防火墙环境", cls: "warn" } : null,
+    ].filter(Boolean);
     $("probe-chips").innerHTML = chips
       .map((c) => `<span class="chip ${c.cls}">${esc(c.label)}</span>`)
       .join("");
     $("probe-notes").innerHTML = (caps.notes || []).map((n) => `<div>• ${esc(n)}</div>`).join("");
 
-    // Activity feed
     const acts = d.activity || [];
     $("activity-list").innerHTML = acts.length
       ? acts
@@ -223,22 +337,49 @@
       : '<div class="hint">暂无操作记录</div>';
   }
 
-  function renderPhoneScreen(d) {
+  function renderPhoneScreen(d, forceRender = false) {
     const isAndroid = d.mode === "android" || d.active_app === "android-engine";
     $("virtual-layer").classList.toggle("hidden", isAndroid);
     $("android-layer").classList.toggle("hidden", !isAndroid);
 
     if (isAndroid) {
       renderAndroidOverlay(d);
-    } else {
-      renderVirtualApp(d);
+      if (state.wsReady && state.ws && d.engine && d.engine.state === "running") {
+        state.ws.send(JSON.stringify({ type: "request_full_frame" }));
+      }
+      return;
+    }
+
+    const sig = computeVirtualSig(d);
+    if (!forceRender && sig === state.lastVirtualSig) {
+      return; // Skip DOM rebuild -> preserves playing video, iframe scroll, & typed input!
+    }
+    // Preserve draft input focus if staying on the same app
+    const root = $("virtual-layer");
+    const activeEl = document.activeElement;
+    const isTypingInVirtual =
+      !forceRender &&
+      activeEl &&
+      root.contains(activeEl) &&
+      ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName);
+    const savedId = isTypingInVirtual ? activeEl.id : null;
+    const savedVal = isTypingInVirtual ? activeEl.value : null;
+
+    state.lastVirtualSig = sig;
+    renderVirtualApp(d);
+
+    if (savedId && $(savedId)) {
+      $(savedId).value = savedVal;
+      $(savedId).focus();
     }
   }
 
   function renderAndroidOverlay(d) {
     const eng = d.engine || {};
     const overlay = $("android-overlay");
-    const streaming = eng.state === "running" && (eng.rfb_connected || eng.active_backend === "remote-adb" || eng.active_backend === "redroid");
+    const streaming =
+      eng.state === "running" &&
+      (eng.rfb_connected || eng.active_backend === "remote-adb" || eng.active_backend === "redroid");
     overlay.classList.toggle("hidden", streaming);
     if (streaming) return;
 
@@ -257,7 +398,7 @@
       btn.textContent = "等待连接中...";
     } else {
       title.textContent = "真安卓微缩引擎待命中";
-      desc.textContent = eng.last_error || "按需唤醒以运行原生 .apk；平时关闭可保持总内存 <30MB。";
+      desc.textContent = eng.last_error || "按需唤醒以运行原生 .apk；平时关闭可保持总内存 <35MB。也可点击「模拟真安卓流」立即测试实时触控推流。";
       btn.textContent = "唤醒真安卓";
     }
 
@@ -288,7 +429,7 @@
             <div class="hero-clock" id="hero-clock">${fmtTime()}</div>
             <div class="hero-sub">
               <span>${esc((d.settings && d.settings.device_name) || "Muse Phone")}</span>
-              <span>${t.total_rss_mb ?? 0}MB RAM · ${(t.disk && t.disk.total_mb) ?? 0}MB</span>
+              <span id="hero-stats">${t.total_rss_mb ?? 0}MB RAM · ${(t.disk && t.disk.total_mb) ?? 0}MB</span>
             </div>
           </div>
           <div class="app-grid">
@@ -326,13 +467,16 @@
     }
 
     if (app === "browser") {
-      const url = d.browser_url || "https://en.m.wikipedia.org";
+      const url = safeUrl(d.browser_url) || "https://en.m.wikipedia.org";
       const bms = d.bookmarks || [];
       root.innerHTML = `
         <div class="vapp">
           <div class="vapp-header">
             <span class="vapp-title">移动浏览器</span>
-            <button class="mini-btn" id="br-popout">新标签打开</button>
+            <div style="display:flex;gap:5px">
+              <button class="mini-btn" id="br-add-bm">收藏</button>
+              <button class="mini-btn" id="br-popout">新标签打开</button>
+            </div>
           </div>
           <div class="vapp-body">
             <form class="inline-form" id="br-form">
@@ -342,7 +486,10 @@
             <div style="display:flex;gap:5px;flex-wrap:wrap">
               ${bms
                 .map(
-                  (b) => `<button class="mini-btn" data-bm-url="${esc(b.url)}">${esc(b.title)}</button>`
+                  (b) => `<span style="display:inline-flex;align-items:center;gap:2px">
+                    <button class="mini-btn" data-bm-url="${esc(b.url)}">${esc(b.title)}</button>
+                    <button class="mini-btn" data-del-bm="${b.id}" style="padding:4px 5px;opacity:0.7" title="删除书签">×</button>
+                  </span>`
                 )
                 .join("")}
             </div>
@@ -356,32 +503,43 @@
         if (u && !/^https?:\/\//i.test(u)) u = "https://" + u;
         api("/api/app/open", "POST", { app: "browser", url: u });
       };
-      $("br-popout").onclick = () => window.open($("br-url").value.trim() || url, "_blank");
+      $("br-add-bm").onclick = () => {
+        const u = $("br-url").value.trim() || url;
+        const title = prompt("书签名称：", u.replace(/^https?:\/\//, "").slice(0, 18));
+        if (title) api("/api/bookmarks", "POST", { title, url: u });
+      };
+      $("br-popout").onclick = () => {
+        const u = safeUrl($("br-url").value.trim() || url);
+        if (u) window.open(u, "_blank", "noopener");
+      };
       root.querySelectorAll("[data-bm-url]").forEach((b) => {
         b.onclick = () => api("/api/app/open", "POST", { app: "browser", url: b.dataset.bmUrl });
+      });
+      root.querySelectorAll("[data-del-bm]").forEach((b) => {
+        b.onclick = () => api(`/api/bookmarks/${b.dataset.delBm}`, "DELETE");
       });
       return;
     }
 
     if (app === "video") {
-      const vurl = d.video_url || "";
+      const vurl = safeUrl(d.video_url, true);
       const media = (d.media || []).filter((m) => m.kind === "video" || m.kind === "audio");
       root.innerHTML = `
         <div class="vapp">
           <div class="vapp-header">
             <span class="vapp-title">影院观看</span>
-            <span class="hint">流畅低耗</span>
+            <span class="hint">流畅低耗 · 分块流式</span>
           </div>
           <div class="vapp-body">
             <form class="inline-form" id="vid-form">
-              <input id="vid-url" value="${esc(vurl)}" placeholder="MP4/WebM 视频链接或本地路径" />
+              <input id="vid-url" value="${esc(vurl)}" placeholder="MP4/WebM 视频链接或 /media/..." />
               <button class="mini-btn" type="submit">播放</button>
             </form>
             ${
               vurl
                 ? `<video class="video-player" controls autoplay src="${esc(vurl)}"></video>
                    <div class="card-meta">正在播放: ${esc(d.video_title || vurl)}</div>`
-                : `<div class="card"><div class="card-meta">输入直链视频地址，或在下方选择已收藏/上传的媒体进行观看。</div></div>`
+                : `<div class="card"><div class="card-meta">输入直链视频地址，或在下方选择已收藏/上传的媒体进行观看（64KB 分块推流，零内存峰值）。</div></div>`
             }
             <div class="card">
               <div class="card-title">媒体库 (${media.length})</div>
@@ -414,21 +572,29 @@
 
     if (app === "notes") {
       const notes = d.notes || [];
+      const editing = notes.find((n) => n.id === state.editingNoteId) || null;
       root.innerHTML = `
         <div class="vapp">
           <div class="vapp-header"><span class="vapp-title">备忘录 (${notes.length})</span></div>
           <div class="vapp-body">
             <form class="card" id="note-form" style="display:flex;flex-direction:column;gap:6px">
-              <input id="note-title" placeholder="笔记标题" required />
-              <textarea id="note-body" placeholder="记录内容（Muse 也可通过 CLI/API 读写）"></textarea>
-              <button class="primary-btn" type="submit">保存笔记</button>
+              <input id="note-title" value="${esc(editing ? editing.title : "")}" placeholder="笔记标题" required />
+              <textarea id="note-body" placeholder="记录内容（Muse 也可通过 CLI/API 读写）">${esc(editing ? editing.body : "")}</textarea>
+              <div class="btn-row">
+                <button class="primary-btn" type="submit">${editing ? "更新笔记" : "保存笔记"}</button>
+                ${editing ? '<button class="ghost-btn" type="button" id="note-cancel-edit">取消</button>' : ""}
+              </div>
             </form>
             ${notes
               .map(
                 (n) => `<div class="card">
-                  <div style="display:flex;justify-content:space-between;align-items:center">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
                     <span class="card-title">${n.pinned ? "📌 " : ""}${esc(n.title)}</span>
-                    <button class="mini-btn" data-del-note="${n.id}">删除</button>
+                    <div style="display:flex;gap:4px">
+                      <button class="mini-btn" data-pin-note="${n.id}" data-pinned="${n.pinned ? 0 : 1}">${n.pinned ? "取消置顶" : "置顶"}</button>
+                      <button class="mini-btn" data-edit-note="${n.id}">编辑</button>
+                      <button class="mini-btn" data-del-note="${n.id}">删</button>
+                    </div>
                   </div>
                   <div class="card-text">${esc(n.body)}</div>
                 </div>`
@@ -438,11 +604,36 @@
         </div>`;
       $("note-form").onsubmit = async (e) => {
         e.preventDefault();
-        await api("/api/notes", "POST", {
-          title: $("note-title").value,
-          body: $("note-body").value,
-        });
+        if (state.editingNoteId) {
+          await api(`/api/notes/${state.editingNoteId}`, "PUT", {
+            title: $("note-title").value,
+            body: $("note-body").value,
+          });
+          state.editingNoteId = null;
+        } else {
+          await api("/api/notes", "POST", {
+            title: $("note-title").value,
+            body: $("note-body").value,
+          });
+        }
+        $("note-title").value = "";
+        $("note-body").value = "";
       };
+      if ($("note-cancel-edit")) {
+        $("note-cancel-edit").onclick = () => {
+          state.editingNoteId = null;
+          renderPhoneScreen(state.data, true);
+        };
+      }
+      root.querySelectorAll("[data-pin-note]").forEach((b) => {
+        b.onclick = () => api(`/api/notes/${b.dataset.pinNote}`, "PUT", { pinned: b.dataset.pinned === "1" });
+      });
+      root.querySelectorAll("[data-edit-note]").forEach((b) => {
+        b.onclick = () => {
+          state.editingNoteId = parseInt(b.dataset.editNote, 10);
+          renderPhoneScreen(state.data, true);
+        };
+      });
       root.querySelectorAll("[data-del-note]").forEach((b) => {
         b.onclick = () => api(`/api/notes/${b.dataset.delNote}`, "DELETE");
       });
@@ -456,7 +647,7 @@
         <div class="vapp">
           <div class="vapp-header"><span class="vapp-title">消息与 Muse 日记</span></div>
           <div class="vapp-body" style="justify-content:space-between">
-            <div style="display:flex;flex-direction:column;gap:8px;overflow-y:auto">
+            <div id="msg-scroll" style="display:flex;flex-direction:column;gap:8px;overflow-y:auto">
               ${msgs
                 .map(
                   (m) => `<div class="msg-bubble ${m.sender.toLowerCase() === "muse" ? "muse" : ""}">
@@ -473,11 +664,15 @@
             </form>
           </div>
         </div>`;
-      $("msg-form").onsubmit = (e) => {
+      const scroll = $("msg-scroll");
+      if (scroll) scroll.scrollTop = scroll.scrollHeight;
+      $("msg-form").onsubmit = async (e) => {
         e.preventDefault();
-        api("/api/messages", "POST", {
+        const bodyVal = $("msg-body").value;
+        $("msg-body").value = "";
+        await api("/api/messages", "POST", {
           sender: $("msg-sender").value || "主人",
-          body: $("msg-body").value,
+          body: bodyVal,
         });
       };
       return;
@@ -515,7 +710,7 @@
                       <button class="mini-btn" data-del-med="${m.id}">删</button>
                     </div>
                   </div>
-                  ${m.kind === "image" ? `<img src="${esc(m.source_ref)}" style="width:100%;border-radius:8px;margin-top:6px" />` : `<div class="card-meta">${esc(m.source_ref)}</div>`}
+                  ${m.kind === "image" ? `<img src="${esc(safeUrl(m.source_ref, true))}" style="width:100%;border-radius:8px;margin-top:6px" />` : `<div class="card-meta">${esc(m.source_ref)}</div>`}
                 </div>`
               )
               .join("")}
@@ -654,9 +849,7 @@
           else if (k === "←") state.calcExpr = state.calcExpr.length > 1 ? state.calcExpr.slice(0, -1) : "0";
           else if (k === "=") {
             try {
-              if (/^[0-9+\-*/().\s]+$/.test(state.calcExpr)) {
-                state.calcExpr = String(Function(`"use strict";return (${state.calcExpr})`)());
-              }
+              state.calcExpr = evalMathExpr(state.calcExpr);
             } catch (_e) {
               state.calcExpr = "Error";
             }
@@ -693,6 +886,7 @@
                 <option value="qemu-tcg" ${cfg.preferred_backend === "qemu-tcg" ? "selected" : ""}>强制无特权 QEMU-TCG</option>
                 <option value="redroid" ${cfg.preferred_backend === "redroid" ? "selected" : ""}>强制 Redroid 容器</option>
                 <option value="remote-adb" ${cfg.preferred_backend === "remote-adb" ? "selected" : ""}>远程 ADB 桥接</option>
+                <option value="demo-rfb" ${cfg.preferred_backend === "demo-rfb" ? "selected" : ""}>内置模拟真安卓流 (Demo)</option>
               </select>
               <button class="primary-btn" id="btn-save-settings">保存设置</button>
             </div>
@@ -711,7 +905,7 @@
           device_name: $("set-name").value,
           wallpaper: $("set-wall").value,
           preferred_backend: $("set-backend").value,
-        });
+        }).then(() => showToast("手机设置已保存"));
       $("set-compact").onclick = async () => {
         const r = await api("/api/storage/compact", "POST", {});
         if (r.ok) showToast("已完成 SQLite 与镜像压缩清理");
@@ -740,6 +934,7 @@
     const canvas = $("android-canvas");
     function mapCoords(ev) {
       const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return [0, 0];
       const x = Math.round(((ev.clientX - rect.left) / rect.width) * canvas.width);
       const y = Math.round(((ev.clientY - rect.top) / rect.height) * canvas.height);
       return [Math.max(0, Math.min(canvas.width - 1, x)), Math.max(0, Math.min(canvas.height - 1, y))];
@@ -754,7 +949,7 @@
     }
     canvas.addEventListener("pointerdown", (ev) => {
       canvas.focus();
-      canvas.setPointerCapture(ev.pointerId);
+      try { canvas.setPointerCapture(ev.pointerId); } catch (_e) {}
       state.pointerDown = true;
       sendPtr(ev, 1);
     });
@@ -781,7 +976,6 @@
     });
   }
 
-  // -- Static Button Bindings --
   function bindStaticEvents() {
     $("btn-mode-virtual").onclick = () => api("/api/mode", "POST", { mode: "virtual" });
     $("btn-mode-android").onclick = () => api("/api/mode", "POST", { mode: "android" });
@@ -811,6 +1005,8 @@
       if (eng && eng.state === "frozen") api("/api/engine/wake", "POST", {});
       else api("/api/engine/start", "POST", {});
     };
+    $("btn-overlay-demo").onclick = () => api("/api/engine/start", "POST", { backend: "demo-rfb" });
+    $("btn-eng-demo").onclick = () => api("/api/engine/start", "POST", { backend: "demo-rfb" });
     $("btn-overlay-back").onclick = () => api("/api/mode", "POST", { mode: "virtual" });
 
     $("btn-eng-start").onclick = () => api("/api/engine/start", "POST", {});
@@ -867,7 +1063,7 @@
     };
   }
 
-  // Live clock tick & telemetry poll
+  // Live clock tick
   setInterval(() => {
     const t = fmtTime();
     $("sb-time").textContent = t;
@@ -875,10 +1071,11 @@
     if (hc) hc.textContent = t;
   }, 5000);
 
+  // Lightweight telemetry poll (NEVER destroys playing video, iframe, or form inputs!)
   setInterval(async () => {
-    const r = await api("/api/state");
-    if (r.ok) applyState(r.data);
-  }, 8000);
+    const r = await api("/api/telemetry");
+    if (r.ok) applyTelemetry(r.data);
+  }, 5000);
 
   bindStaticEvents();
   bindCanvasControls();

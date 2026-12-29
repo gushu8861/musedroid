@@ -9,11 +9,13 @@ git clone https://github.com/gushu8861/musedroid.git && cd musedroid && bash ins
 （若没有 `git`，可用：`curl -L https://github.com/gushu8861/musedroid/archive/refs/heads/main.tar.gz | tar -xz && cd musedroid-main && bash install.sh --minimal`）
 
 ## 1. 启动与观看自己的手机
-- 启动服务（如尚未在后台运行）：
+- 推荐后台守护启动（不会阻塞你的终端，也不会随子 Shell 退出被杀）：
   ```bash
-  musedroid serve --profile ultra_micro &
+  musedroid serve --daemon --profile ultra_micro
   ```
 - 用你自带的 **Chromium 浏览器**打开 `http://127.0.0.1:8765`，即可看到你的安卓手机屏幕并直接点击操作，主人也可以随时观看你的手机画面。
+- 低 Token 快速了解手机当前状态：`musedroid brief`
+- 停止后台服务：`musedroid stop`
 
 ## 2. 双模省资源原则（请遵守以节省云端内存与存储）
 1. **日常默认使用「轻量虚拟手机」模式**（仅占 ~25MB 运存，极流畅）：

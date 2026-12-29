@@ -18,10 +18,12 @@ class HostCapabilities:
     cpu_count: int
     ram_total_mb: int
     ram_available_mb: int
+    cgroup_ram_limit_mb: int
     disk_free_mb: int
     in_container: bool
     container_runtime: str
     unprivileged_userns: bool
+    has_outbound_proxy: bool
     has_kvm: bool
     kvm_accessible: bool
     has_binder: bool
@@ -47,7 +49,24 @@ def _read_text(path: str) -> str:
         return ""
 
 
-def _linux_meminfo_mb() -> tuple[int, int]:
+def _linux_cgroup_mem_limit_mb() -> int:
+    """Detect container cgroup v2 or v1 memory limit in MB (0 if unlimited/unavailable)."""
+    # cgroup v2
+    v2 = _read_text("/sys/fs/cgroup/memory.max")
+    if v2.isdigit():
+        val = int(v2)
+        if 0 < val < (1 << 50):
+            return val // (1024 * 1024)
+    # cgroup v1
+    v1 = _read_text("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    if v1.isdigit():
+        val = int(v1)
+        if 0 < val < (1 << 50):
+            return val // (1024 * 1024)
+    return 0
+
+
+def _linux_meminfo_mb() -> tuple[int, int, int]:
     text = _read_text("/proc/meminfo")
     total_kb = 0
     avail_kb = 0
@@ -64,7 +83,19 @@ def _linux_meminfo_mb() -> tuple[int, int]:
                 free_kb = val
     if avail_kb == 0:
         avail_kb = free_kb
-    return total_kb // 1024, avail_kb // 1024
+
+    total_mb = total_kb // 1024
+    avail_mb = avail_kb // 1024
+    cg_limit_mb = _linux_cgroup_mem_limit_mb()
+    if cg_limit_mb > 0 and (total_mb == 0 or cg_limit_mb < total_mb):
+        total_mb = cg_limit_mb
+        cg_cur = _read_text("/sys/fs/cgroup/memory.current")
+        if cg_cur.isdigit():
+            used_mb = int(cg_cur) // (1024 * 1024)
+            avail_mb = max(0, cg_limit_mb - used_mb)
+        else:
+            avail_mb = min(avail_mb, cg_limit_mb)
+    return total_mb, avail_mb, cg_limit_mb
 
 
 def _detect_container() -> tuple[bool, str, bool]:
@@ -93,7 +124,7 @@ def _detect_container() -> tuple[bool, str, bool]:
                 runtime = token
                 break
 
-    # Detect user-namespace mapping (e.g. Muse Secure VM maps UID 0 -> 131072+)
+    # Detect user-namespace mapping (e.g. Meta Muse Secure VM maps UID 0 -> 131072+)
     uid_map = _read_text("/proc/self/uid_map")
     for line in uid_map.splitlines():
         parts = line.split()
@@ -108,7 +139,7 @@ def _detect_container() -> tuple[bool, str, bool]:
     return in_container, runtime, unprivileged_userns
 
 
-def _command_works(cmd: List[str], timeout: float = 2.0) -> bool:
+def _command_works(cmd: List[str], timeout: float = 1.5) -> bool:
     try:
         proc = subprocess.run(
             cmd,
@@ -124,11 +155,12 @@ def _command_works(cmd: List[str], timeout: float = 2.0) -> bool:
 
 def _find_qemu_binary(arch: str) -> Optional[str]:
     norm = arch.lower()
-    candidates = []
     if norm in ("x86_64", "amd64"):
         candidates = [
             "qemu-system-x86_64",
             "qemu-system-i386",
+            "qemu-kvm",
+            "kvm",
             "qemu-system-aarch64",
         ]
     elif norm in ("aarch64", "arm64"):
@@ -146,6 +178,9 @@ def _find_qemu_binary(arch: str) -> Optional[str]:
         found = shutil.which(binary)
         if found:
             return found
+    for fallback in ("/usr/libexec/qemu-kvm", "/usr/bin/qemu-system-x86_64"):
+        if Path(fallback).exists() and os.access(fallback, os.X_OK):
+            return fallback
     return None
 
 
@@ -155,9 +190,9 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
     cpu_count = os.cpu_count() or 1
 
     if os_name == "Linux":
-        ram_total_mb, ram_available_mb = _linux_meminfo_mb()
+        ram_total_mb, ram_available_mb, cgroup_ram_limit_mb = _linux_meminfo_mb()
     else:
-        ram_total_mb, ram_available_mb = 0, 0
+        ram_total_mb, ram_available_mb, cgroup_ram_limit_mb = 0, 0, 0
 
     target_dir = base_path or Path.cwd()
     try:
@@ -166,6 +201,10 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
         disk_free_mb = 0
 
     in_container, container_runtime, unprivileged_userns = _detect_container()
+    has_outbound_proxy = any(
+        bool(os.environ.get(k))
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY")
+    )
 
     has_kvm = os_name == "Linux" and Path("/dev/kvm").exists()
     kvm_accessible = has_kvm and os.access("/dev/kvm", os.R_OK | os.W_OK)
@@ -179,10 +218,15 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
         Path("/dev/ashmem").exists() or Path("/dev/shm").exists()
     )
 
+    # Skip slow docker/podman info check inside unprivileged userns without binder
     docker_bin = shutil.which("docker")
     podman_bin = shutil.which("podman")
-    has_docker = bool(docker_bin and _command_works([docker_bin, "info"]))
-    has_podman = bool(podman_bin and _command_works([podman_bin, "info"]))
+    has_docker = bool(
+        docker_bin and not unprivileged_userns and _command_works([docker_bin, "info"])
+    )
+    has_podman = bool(
+        podman_bin and not unprivileged_userns and _command_works([podman_bin, "info"])
+    )
 
     qemu_binary = _find_qemu_binary(arch)
     qemu_img_binary = shutil.which("qemu-img")
@@ -192,7 +236,7 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
         Path("/sys/block/zram0").exists() or "zram" in _read_text("/proc/swaps")
     )
 
-    available_backends: List[str] = ["virtual-desktop"]
+    available_backends: List[str] = ["virtual-desktop", "demo-rfb"]
     notes: List[str] = []
 
     if qemu_binary and kvm_accessible:
@@ -204,7 +248,6 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
     if adb_binary:
         available_backends.append("remote-adb")
 
-    # Determine best real-Android backend
     if "qemu-kvm" in available_backends:
         recommended = "qemu-kvm"
         notes.append("检测到 /dev/kvm 可用，真安卓引擎将自动启用硬件加速（接近原生流畅度）。")
@@ -228,11 +271,13 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
     else:
         recommended = "virtual-desktop"
         notes.append(
-            "当前仅启用极轻虚拟安卓手机模式（<30MB 内存）；如需在本地运行 .apk，请运行 install.sh 安装轻量 qemu-system。"
+            "当前默认启用极轻虚拟安卓手机模式（<35MB 内存）；如需在本地运行 .apk，请运行 bash install.sh --with-qemu。"
         )
 
     if unprivileged_userns:
         notes.append("已识别 User Namespace 映射（如 Meta Muse Secure VM），所有组件均以零特权用户态运行。")
+    if has_outbound_proxy:
+        notes.append("检测到代理/防火墙环境变量（如 Muse Sentinel），本软件前端 100% 离线零外部 CDN 依赖。")
 
     return HostCapabilities(
         os_name=os_name,
@@ -240,10 +285,12 @@ def probe_host(base_path: Path | None = None) -> HostCapabilities:
         cpu_count=cpu_count,
         ram_total_mb=ram_total_mb,
         ram_available_mb=ram_available_mb,
+        cgroup_ram_limit_mb=cgroup_ram_limit_mb,
         disk_free_mb=disk_free_mb,
         in_container=in_container,
         container_runtime=container_runtime,
         unprivileged_userns=unprivileged_userns,
+        has_outbound_proxy=has_outbound_proxy,
         has_kvm=has_kvm,
         kvm_accessible=kvm_accessible,
         has_binder=has_binder,
@@ -323,7 +370,6 @@ def get_dir_size_mb(path: Path) -> float:
             fpath = Path(root) / fname
             try:
                 st = fpath.stat()
-                # On Linux prefer st_blocks (actual sparse allocation) when smaller
                 blocks = getattr(st, "st_blocks", None)
                 if blocks is not None and blocks > 0:
                     total += min(st.st_size, blocks * 512)

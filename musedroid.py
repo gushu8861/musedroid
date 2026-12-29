@@ -8,7 +8,10 @@ import base64
 import json
 import os
 import signal
+import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -31,6 +34,7 @@ def _api_call(
     method: str = "GET",
     payload: Optional[Dict[str, Any]] = None,
     raw: bool = False,
+    timeout: float = 30.0,
 ) -> Any:
     url = base_url.rstrip("/") + path
     data = None
@@ -40,7 +44,7 @@ def _api_call(
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read()
             if raw:
                 return body
@@ -54,7 +58,7 @@ def _api_call(
     except urllib.error.URLError as exc:
         return {
             "ok": False,
-            "error": f"无法连接 MuseDroid 服务 ({base_url}): {exc.reason}。请先运行 `musedroid serve`。",
+            "error": f"无法连接 MuseDroid 服务 ({base_url}): {exc.reason}。请先运行 `musedroid serve --daemon`。",
         }
 
 
@@ -63,6 +67,75 @@ def _print(obj: Any, as_json: bool = False) -> None:
         print(json.dumps(obj, indent=2, ensure_ascii=False))
     else:
         print(obj)
+
+
+def _spawn_daemon(args: argparse.Namespace, cfg: MuseDroidConfig) -> int:
+    """Launch MuseDroid cleanly in background (safe for Meta Muse ephemeral shells)."""
+    log_path = cfg.runtime_dir / "daemon.log"
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--home", str(cfg.home_dir), "serve"]
+    if args.host:
+        cmd.extend(["--host", args.host])
+    if args.port:
+        cmd.extend(["--port", str(args.port)])
+    if args.profile:
+        cmd.extend(["--profile", args.profile])
+    if args.backend:
+        cmd.extend(["--backend", args.backend])
+    if args.remote_adb:
+        cmd.extend(["--remote-adb", args.remote_adb])
+    if args.base_image:
+        cmd.extend(["--base-image", args.base_image])
+    if getattr(args, "demo", False):
+        cmd.append("--demo")
+
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    with open(log_path, "wb") as log_fp:
+        popen_kwargs["stdout"] = log_fp
+        popen_kwargs["stderr"] = subprocess.STDOUT
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+
+    target_url = f"http://{cfg.host}:{cfg.port}"
+    deadline = time.time() + 8.0
+    healthy = False
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        res = _api_call(target_url, "/api/health", timeout=1.0)
+        if isinstance(res, dict) and res.get("ok"):
+            healthy = True
+            break
+        time.sleep(0.2)
+
+    if healthy:
+        _print(
+            {
+                "ok": True,
+                "pid": proc.pid,
+                "url": target_url,
+                "home_dir": str(cfg.home_dir),
+                "log_file": str(log_path),
+            },
+            as_json=True,
+        )
+        return 0
+
+    tail = log_path.read_text(encoding="utf-8", errors="replace")[-500:] if log_path.exists() else ""
+    _print(
+        {"ok": False, "error": "Daemon failed to become healthy", "pid": proc.pid, "log": tail},
+        as_json=True,
+    )
+    return 1
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -81,11 +154,26 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cfg.base_image_path = args.base_image
     cfg.save()
 
+    if getattr(args, "daemon", False):
+        return _spawn_daemon(args, cfg)
+
     ctrl = PhoneController(cfg)
+    if getattr(args, "demo", False):
+        ctrl.engine.start("demo-rfb")
+        ctrl.active_mode = "android"
+        ctrl.active_app = "android-engine"
+
     server = MuseDroidHTTPServer((cfg.host, cfg.port), ctrl)
+    pid_file = cfg.runtime_dir / "musedroid.pid"
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+
+    # CRITICAL: run server.shutdown_clean() on a helper thread so SIGINT/SIGTERM never deadlocks serve_forever()!
+    shutting_down = threading.Event()
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
-        server.shutdown_clean()
+        if not shutting_down.is_set():
+            shutting_down.set()
+            threading.Thread(target=server.shutdown_clean, daemon=True).start()
 
     for sig_name in ("SIGINT", "SIGTERM"):
         sig = getattr(signal, sig_name, None)
@@ -98,6 +186,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     caps = ctrl.engine.caps
     tel = ctrl.get_telemetry()
     print(f"MuseDroid v{__version__} running at http://{cfg.host}:{cfg.port}")
+    print(f"  PID           : {os.getpid()}")
     print(f"  Home Dir      : {cfg.home_dir}")
     print(f"  Profile       : {cfg.profile.name} ({cfg.profile.ram_mb}MB RAM, {cfg.profile.width}x{cfg.profile.height})")
     print(f"  Host Env      : {caps.os_name}/{caps.arch} ({caps.container_runtime})")
@@ -107,10 +196,38 @@ def cmd_serve(args: argparse.Namespace) -> int:
     sys.stdout.flush()
 
     try:
-        server.serve_forever(poll_interval=0.5)
+        server.serve_forever(poll_interval=0.25)
     finally:
+        server.shutdown_clean()
         ctrl.close()
+        try:
+            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink()
+        except OSError:
+            pass
     return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    cfg = MuseDroidConfig.load(args.home)
+    base = args.url
+    res = _api_call(base, "/api/shutdown", "POST", {}, timeout=3.0)
+    if isinstance(res, dict) and res.get("ok"):
+        _print(res, as_json=True)
+        return 0
+    pid_file = cfg.runtime_dir / "musedroid.pid"
+    if pid_file.exists():
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+            os.kill(pid, signal.SIGTERM)
+            pid_file.unlink(missing_ok=True)
+            _print({"ok": True, "stopped_pid": pid}, as_json=True)
+            return 0
+        except Exception as exc:
+            _print({"ok": False, "error": str(exc)}, as_json=True)
+            return 1
+    _print({"ok": False, "error": "MuseDroid daemon does not appear to be running."}, as_json=True)
+    return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -129,7 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = p.add_subparsers(dest="command", required=True)
 
-    # serve
+    # serve & stop & logs
     sp = sub.add_parser("serve", parents=[common], help="Start MuseDroid web/API/engine server")
     sp.add_argument("--host", default=None)
     sp.add_argument("--port", type=int, default=None)
@@ -137,16 +254,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--backend", default=None)
     sp.add_argument("--remote-adb", default=None)
     sp.add_argument("--base-image", default=None)
+    sp.add_argument("--daemon", action="store_true", help="Detach and run in background (recommended for Muse)")
+    sp.add_argument("--demo", action="store_true", help="Auto-start interactive Demo Android RFB screen")
 
-    # probe & status
+    sub.add_parser("stop", parents=[common], help="Gracefully stop running MuseDroid daemon")
+    sub.add_parser("logs", parents=[common], help="Show QEMU / daemon recent logs")
+
+    # probe & status & brief
     sub.add_parser("probe", parents=[common], help="Probe Linux host virtualization & container capabilities")
     sub.add_parser("status", parents=[common], help="Show live phone, engine, memory & disk telemetry")
+    sub.add_parser("brief", parents=[common], help="Ultra-compact low-token summary for Meta Muse AI")
 
     # mode & open
     mp = sub.add_parser("mode", parents=[common], help="Switch phone mode (virtual | android)")
     mp.add_argument("target", choices=["virtual", "android"])
 
-    op = sub.add_parser("open", parents=[common], help="Open a virtual phone app (home/browser/video/notes/messages/gallery/apps/clock/calculator/settings/android-engine)")
+    op = sub.add_parser("open", parents=[common], help="Open a virtual phone app")
     op.add_argument("app")
     op.add_argument("--target-url", dest="target_url", default=None)
     op.add_argument("--title", default=None)
@@ -223,6 +346,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.command == "serve":
         return cmd_serve(args)
+    if args.command == "stop":
+        return cmd_stop(args)
 
     if args.command == "probe":
         cfg = MuseDroidConfig.load(args.home)
@@ -231,6 +356,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     base = args.url
+    if args.command == "logs":
+        res = _api_call(base, "/api/engine/logs")
+        _print(res, as_json=True)
+        return 0 if res.get("ok") else 1
+
+    if args.command == "brief":
+        res = _api_call(base, "/api/muse/brief")
+        _print(res, as_json=True)
+        return 0 if res.get("ok", True) is not False else 1
+
     if args.command == "status":
         res = _api_call(base, "/api/state")
         if args.json:

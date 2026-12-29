@@ -10,7 +10,6 @@ import socket
 import struct
 import threading
 import time
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Set, Tuple
@@ -20,6 +19,8 @@ from .phone_os import PhoneController
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+MAX_WS_FRAME_BYTES = 4 * 1024 * 1024  # 4MB safety cap for low-RAM containers
+STREAM_CHUNK_BYTES = 64 * 1024        # 64KB chunked media streaming (prevents RAM spikes!)
 
 
 def ws_encode_frame(payload: bytes, opcode: int = 1) -> bytes:
@@ -35,8 +36,23 @@ def ws_encode_frame(payload: bytes, opcode: int = 1) -> bytes:
     return header + payload
 
 
+def _unmask(data: bytes, mask_key: bytes) -> bytes:
+    out = bytearray(data)
+    k0, k1, k2, k3 = mask_key
+    for i in range(0, len(out) - 3, 4):
+        out[i] ^= k0
+        out[i + 1] ^= k1
+        out[i + 2] ^= k2
+        out[i + 3] ^= k3
+    rem = len(out) & 3
+    base = len(out) - rem
+    for j in range(rem):
+        out[base + j] ^= mask_key[j]
+    return bytes(out)
+
+
 def ws_recv_frame(sock: socket.socket) -> Optional[Tuple[int, bytes]]:
-    """Read one RFC 6455 frame from a client socket. Returns (opcode, payload) or None on EOF."""
+    """Read one complete RFC 6455 message (handling fragmented frames) from socket."""
     def _exact(n: int) -> bytes:
         buf = bytearray()
         while len(buf) < n:
@@ -46,31 +62,55 @@ def ws_recv_frame(sock: socket.socket) -> Optional[Tuple[int, bytes]]:
             buf.extend(chunk)
         return bytes(buf)
 
-    try:
-        hdr = _exact(2)
-    except (EOFError, OSError, socket.timeout):
-        return None
+    assembled = bytearray()
+    msg_opcode = -1
 
-    opcode = hdr[0] & 0x0F
-    masked = bool(hdr[1] & 0x80)
-    length = hdr[1] & 0x7F
-    if length == 126:
-        length = struct.unpack("!H", _exact(2))[0]
-    elif length == 127:
-        length = struct.unpack("!Q", _exact(8))[0]
+    while True:
+        try:
+            hdr = _exact(2)
+        except (EOFError, OSError, socket.timeout):
+            return None
 
-    mask_key = _exact(4) if masked else b""
-    data = bytearray(_exact(length)) if length > 0 else bytearray()
-    if masked and length > 0:
-        for i in range(length):
-            data[i] ^= mask_key[i & 3]
-    return opcode, bytes(data)
+        fin = bool(hdr[0] & 0x80)
+        opcode = hdr[0] & 0x0F
+        masked = bool(hdr[1] & 0x80)
+        length = hdr[1] & 0x7F
+        if length == 126:
+            try:
+                length = struct.unpack("!H", _exact(2))[0]
+            except (EOFError, OSError):
+                return None
+        elif length == 127:
+            try:
+                length = struct.unpack("!Q", _exact(8))[0]
+            except (EOFError, OSError):
+                return None
+
+        if length > MAX_WS_FRAME_BYTES or (len(assembled) + length) > MAX_WS_FRAME_BYTES:
+            return (0x8, b"")  # Close on oversized frame
+
+        try:
+            mask_key = _exact(4) if masked else b""
+            raw = _exact(length) if length > 0 else b""
+        except (EOFError, OSError):
+            return None
+
+        payload = _unmask(raw, mask_key) if (masked and raw) else raw
+
+        # Control frames (Close/Ping/Pong) are never fragmented
+        if opcode >= 0x8:
+            return opcode, payload
+
+        if msg_opcode == -1:
+            msg_opcode = opcode
+        assembled.extend(payload)
+        if fin:
+            return msg_opcode, bytes(assembled)
 
 
 def pack_screen_rect_packet(
     fb_w: int, fb_h: int, rx: int, ry: int, rw: int, rh: int, zlib_rgbx: bytes
 ) -> bytes:
-    """Pack a dirty-rect frame packet for the browser Canvas decoder."""
     return (
         struct.pack("!2sBBHHHHHH", b"MD", 1, 0, fb_w, fb_h, rx, ry, rw, rh) + zlib_rgbx
     )
@@ -128,6 +168,7 @@ class MuseDroidHTTPServer(ThreadingHTTPServer):
         self._ws_lock = threading.Lock()
         self._ws_clients: Set[WSClient] = set()
         self._adb_stream_stop = threading.Event()
+        self._shutdown_once = threading.Event()
         super().__init__(server_address, MuseDroidHandler)
 
         controller.add_event_listener(self._on_phone_event)
@@ -140,12 +181,12 @@ class MuseDroidHTTPServer(ThreadingHTTPServer):
     def register_ws(self, client: WSClient) -> None:
         with self._ws_lock:
             self._ws_clients.add(client)
-            self.controller.engine.active_viewers = len(self._ws_clients)
+            self.controller.engine.set_active_viewers(len(self._ws_clients))
 
     def unregister_ws(self, client: WSClient) -> None:
         with self._ws_lock:
             self._ws_clients.discard(client)
-            self.controller.engine.active_viewers = len(self._ws_clients)
+            self.controller.engine.set_active_viewers(len(self._ws_clients))
         client.close()
 
     def broadcast_json(self, obj: Dict[str, Any]) -> None:
@@ -175,7 +216,6 @@ class MuseDroidHTTPServer(ThreadingHTTPServer):
         self.broadcast_binary(pkt)
 
     def _adb_poll_loop(self) -> None:
-        """Fallback streamer for Redroid / Remote-ADB backends that don't expose VNC."""
         while not self._adb_stream_stop.wait(0.8):
             with self._ws_lock:
                 has_clients = bool(self._ws_clients)
@@ -193,6 +233,9 @@ class MuseDroidHTTPServer(ThreadingHTTPServer):
                 self.broadcast_binary(pack_screen_png_packet(prof.width, prof.height, png))
 
     def shutdown_clean(self) -> None:
+        if self._shutdown_once.is_set():
+            return
+        self._shutdown_once.set()
         self._adb_stream_stop.set()
         with self._ws_lock:
             clients = list(self._ws_clients)
@@ -208,15 +251,23 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
     server: MuseDroidHTTPServer
 
     def log_message(self, format: str, *args: Any) -> None:
-        # Keep stdout ultra-clean and prevent log spam in cloud containers
         pass
 
     @property
     def ctrl(self) -> PhoneController:
         return self.server.controller
 
+    def _parse_int_tail(self, path: str) -> Optional[int]:
+        tail = path.rsplit("/", 1)[-1]
+        if tail.isdigit():
+            return int(tail)
+        return None
+
     def _read_json_body(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw_len = self.headers.get("Content-Length", "0") or "0"
+        if not raw_len.isdigit():
+            raise ValueError("Invalid Content-Length header")
+        length = int(raw_len)
         if length <= 0:
             return {}
         if length > 64 * 1024 * 1024:
@@ -224,7 +275,10 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         if not raw:
             return {}
-        return json.loads(raw.decode("utf-8"))
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("JSON body must be an object")
+        return obj
 
     def _send_json(self, data: Any, status: int = 200) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -236,7 +290,11 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_bytes(
-        self, data: bytes, content_type: str, status: int = 200, extra_headers: Optional[Dict[str, str]] = None
+        self,
+        data: bytes,
+        content_type: str,
+        status: int = 200,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -257,37 +315,64 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             ctype += "; charset=utf-8"
 
         size = fpath.stat().st_size
+        start = 0
+        end = size - 1
+        status = 200
+        extra: Dict[str, str] = {"Accept-Ranges": "bytes"} if allow_range else {"Cache-Control": "no-cache"}
+
         range_hdr = self.headers.get("Range") if allow_range else None
         if range_hdr and range_hdr.startswith("bytes="):
-            spec = range_hdr[6:].split(",")[0]
-            start_s, _, end_s = spec.partition("-")
-            start = int(start_s) if start_s else 0
-            end = int(end_s) if end_s else size - 1
+            spec = range_hdr[6:].split(",")[0].strip()
+            start_s, sep, end_s = spec.partition("-")
+            if not sep:
+                self._send_json({"error": "Invalid Range header"}, 400)
+                return
+            try:
+                if start_s == "" and end_s != "":
+                    # Suffix range: bytes=-500 (last 500 bytes)
+                    suffix_len = int(end_s)
+                    if suffix_len <= 0:
+                        raise ValueError()
+                    start = max(0, size - suffix_len)
+                    end = size - 1
+                else:
+                    start = int(start_s) if start_s else 0
+                    end = int(end_s) if end_s else size - 1
+            except ValueError:
+                self._send_json({"error": "Malformed Range values"}, 400)
+                return
+
             end = min(end, size - 1)
-            if start > end or start < 0:
+            if size == 0 or start > end or start < 0:
                 self.send_response(416)
                 self.send_header("Content-Range", f"bytes */{size}")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            chunk_len = end - start + 1
-            with open(fpath, "rb") as fp:
-                fp.seek(start)
-                chunk = fp.read(chunk_len)
-            self._send_bytes(
-                chunk,
-                ctype,
-                status=206,
-                extra_headers={
-                    "Accept-Ranges": "bytes",
-                    "Content-Range": f"bytes {start}-{end}/{size}",
-                },
-            )
-            return
+            status = 206
+            extra["Content-Range"] = f"bytes {start}-{end}/{size}"
 
-        data = fpath.read_bytes()
-        extra = {"Accept-Ranges": "bytes"} if allow_range else {"Cache-Control": "no-cache"}
-        self._send_bytes(data, ctype, status=200, extra_headers=extra)
+        remaining = (end - start + 1) if size > 0 else 0
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(remaining))
+        for k, v in extra.items():
+            self.send_header(k, v)
+        self.end_headers()
+
+        # Stream in 64KB chunks so large videos NEVER spike daemon RAM!
+        if remaining > 0:
+            try:
+                with open(fpath, "rb") as fp:
+                    fp.seek(start)
+                    while remaining > 0:
+                        chunk = fp.read(min(STREAM_CHUNK_BYTES, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
     # -- WebSocket upgrade --
     def _handle_websocket(self) -> None:
@@ -307,12 +392,15 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         )
         self.connection.sendall(resp.encode("ascii"))
         self.connection.settimeout(None)
+        # CRITICAL: tell BaseHTTPRequestHandler not to attempt HTTP/1.1 keep-alive after WS closes!
+        self.close_connection = True
 
         client = WSClient(self.connection)
         self.server.register_ws(client)
         try:
-            # Send initial state snapshot & full RFB frame if connected
-            client.send_json({"type": "state", "payload": {"reason": "init", "state": self.ctrl.get_full_state()}})
+            client.send_json(
+                {"type": "state", "payload": {"reason": "init", "state": self.ctrl.get_full_state()}}
+            )
             full = self.ctrl.engine.rfb.get_full_frame_packet()
             if full:
                 client.send_binary(pack_screen_rect_packet(*full))
@@ -322,11 +410,11 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
                 if frame is None:
                     break
                 opcode, payload = frame
-                if opcode == 0x8:  # Close
+                if opcode == 0x8:
                     break
-                elif opcode == 0x9:  # Ping
+                elif opcode == 0x9:
                     client.send_pong(payload)
-                elif opcode == 0x1:  # Text JSON command
+                elif opcode == 0x1:
                     self._handle_ws_command(client, payload.decode("utf-8", errors="replace"))
         finally:
             self.server.unregister_ws(client)
@@ -340,9 +428,12 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         if mtype == "ping":
             client.send_json({"type": "pong", "ts": time.time()})
         elif mtype == "pointer":
-            self.ctrl.engine.send_pointer(
-                int(msg.get("x", 0)), int(msg.get("y", 0)), int(msg.get("buttons", 0))
-            )
+            try:
+                self.ctrl.engine.send_pointer(
+                    int(msg.get("x", 0)), int(msg.get("y", 0)), int(msg.get("buttons", 0))
+                )
+            except (TypeError, ValueError):
+                pass
         elif mtype == "key":
             self.ctrl.engine.send_key(str(msg.get("key", "")), msg.get("down"))
         elif mtype == "request_full_frame":
@@ -378,6 +469,12 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         if path == "/api/health":
             self._send_json({"ok": True, "ts": time.time(), "mode": self.ctrl.active_mode})
             return
+        if path == "/api/telemetry":
+            self._send_json(self.ctrl.get_telemetry())
+            return
+        if path == "/api/muse/brief":
+            self._send_json(self.ctrl.get_muse_brief())
+            return
         if path == "/api/state":
             self._send_json(self.ctrl.get_full_state())
             return
@@ -410,6 +507,9 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
         if path == "/api/engine/status":
             self._send_json(self.ctrl.engine.status())
             return
+        if path == "/api/engine/logs":
+            self._send_json({"ok": True, "log": self.ctrl.engine.get_qemu_log_tail()})
+            return
         if path == "/api/engine/screen.png":
             png = self.ctrl.engine.get_screenshot_png()
             if not png:
@@ -431,24 +531,31 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
 
         actor = str(body.get("actor", "user"))
 
+        if path == "/api/shutdown":
+            self._send_json({"ok": True, "message": "Shutting down MuseDroid"})
+            threading.Thread(target=self.server.shutdown_clean, daemon=True).start()
+            return
+
         if path == "/api/mode":
             res = self.ctrl.switch_mode(str(body.get("mode", "virtual")), actor=actor)
             self._send_json(res, 200 if res.get("ok") else 400)
             return
         if path == "/api/app/open":
-            res = self.ctrl.open_app(
-                str(body.get("app", "home")),
-                url=body.get("url"),
-                title=body.get("title"),
-                actor=actor,
-            )
-            self._send_json(res)
+            try:
+                res = self.ctrl.open_app(
+                    str(body.get("app", "home")),
+                    url=body.get("url"),
+                    title=body.get("title"),
+                    actor=actor,
+                )
+                self._send_json(res)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
             return
         if path == "/api/settings":
             self._send_json(self.ctrl.update_settings(body, actor=actor))
             return
 
-        # Notes
         if path == "/api/notes":
             item = self.ctrl.add_note(
                 str(body.get("title", "")),
@@ -459,7 +566,6 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "note": item}, 201)
             return
 
-        # Messages
         if path == "/api/messages":
             item = self.ctrl.send_message(
                 str(body.get("sender", "Muse")),
@@ -471,22 +577,24 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/messages/read":
             count = self.ctrl.storage.mark_messages_read()
-            self.ctrl._notify_state("messages_read")
+            if count > 0:
+                self.ctrl._notify_state("messages_read")
             self._send_json({"ok": True, "marked": count})
             return
 
-        # Bookmarks
         if path == "/api/bookmarks":
-            item = self.ctrl.add_bookmark(
-                str(body.get("title", "")),
-                str(body.get("url", "")),
-                str(body.get("icon", "globe")),
-                str(body.get("category", "web")),
-            )
-            self._send_json({"ok": True, "bookmark": item}, 201)
+            try:
+                item = self.ctrl.add_bookmark(
+                    str(body.get("title", "")),
+                    str(body.get("url", "")),
+                    str(body.get("icon", "globe")),
+                    str(body.get("category", "web")),
+                )
+                self._send_json({"ok": True, "bookmark": item}, 201)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
             return
 
-        # Media
         if path == "/api/media":
             try:
                 item = self.ctrl.add_media(
@@ -502,7 +610,6 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(exc)}, 400)
             return
 
-        # Alarms
         if path == "/api/alarms":
             item = self.ctrl.add_alarm(
                 str(body.get("label", "闹钟")),
@@ -512,22 +619,29 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "alarm": item}, 201)
             return
 
-        # Apps (PWA or APK)
         if path == "/api/apps/pwa":
-            app = self.ctrl.install_pwa(
-                str(body.get("name", "Web App")),
-                str(body.get("url", "")),
-                str(body.get("icon", "globe")),
-            )
-            self._send_json({"ok": True, "app": app}, 201)
+            try:
+                app = self.ctrl.install_pwa(
+                    str(body.get("name", "Web App")),
+                    str(body.get("url", "")),
+                    str(body.get("icon", "globe")),
+                )
+                self._send_json({"ok": True, "app": app}, 201)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
             return
         if path == "/api/apps/apk":
             b64 = body.get("content_b64")
             fname = str(body.get("filename", "app.apk"))
-            if not b64:
+            if not b64 or not isinstance(b64, str):
                 self._send_json({"ok": False, "error": "Missing content_b64"}, 400)
                 return
-            res = self.ctrl.upload_and_install_apk(fname, base64.b64decode(b64), actor=actor)
+            try:
+                raw_bytes = base64.b64decode(b64, validate=True)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": f"Invalid base64 APK payload: {exc}"}, 400)
+                return
+            res = self.ctrl.upload_and_install_apk(fname, raw_bytes, actor=actor)
             self._send_json(res, 201)
             return
 
@@ -560,9 +674,13 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             self._send_json(res, 200 if res.get("ok") else 400)
             return
         if path == "/api/engine/attach-vnc":
+            try:
+                vnc_port = int(body.get("port", self.ctrl.config.vnc_port))
+            except (TypeError, ValueError):
+                self._send_json({"ok": False, "error": "Invalid VNC port"}, 400)
+                return
             res = self.ctrl.engine.attach_external_vnc(
-                str(body.get("host", "127.0.0.1")),
-                int(body.get("port", self.ctrl.config.vnc_port)),
+                str(body.get("host", "127.0.0.1")), vnc_port
             )
             if res.get("ok"):
                 self.ctrl.active_mode = "android"
@@ -571,17 +689,23 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             self._send_json(res, 200 if res.get("ok") else 400)
             return
         if path == "/api/engine/tap":
-            res = self.ctrl.engine.send_tap(int(body.get("x", 0)), int(body.get("y", 0)))
+            try:
+                x, y = int(body.get("x", 0)), int(body.get("y", 0))
+            except (TypeError, ValueError):
+                self._send_json({"ok": False, "error": "Invalid tap coordinates"}, 400)
+                return
+            res = self.ctrl.engine.send_tap(x, y)
             self._send_json(res, 200 if res.get("ok") else 400)
             return
         if path == "/api/engine/swipe":
-            res = self.ctrl.engine.send_swipe(
-                int(body.get("x1", 0)),
-                int(body.get("y1", 0)),
-                int(body.get("x2", 0)),
-                int(body.get("y2", 0)),
-                int(body.get("duration_ms", 240)),
-            )
+            try:
+                x1, y1 = int(body.get("x1", 0)), int(body.get("y1", 0))
+                x2, y2 = int(body.get("x2", 0)), int(body.get("y2", 0))
+                dur = int(body.get("duration_ms", 240))
+            except (TypeError, ValueError):
+                self._send_json({"ok": False, "error": "Invalid swipe coordinates"}, 400)
+                return
+            res = self.ctrl.engine.send_swipe(x1, y1, x2, y2, dur)
             self._send_json(res, 200 if res.get("ok") else 400)
             return
         if path == "/api/engine/key":
@@ -604,7 +728,6 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             self._send_json(self.ctrl.engine.load_snapshot(str(body.get("name", "quick"))))
             return
 
-        # Storage compaction & overlay reset
         if path == "/api/storage/compact":
             self._send_json(self.ctrl.optimize_all(actor=actor))
             return
@@ -625,14 +748,20 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/notes/"):
-            note_id = int(path.rsplit("/", 1)[1])
+            note_id = self._parse_int_tail(path)
+            if note_id is None:
+                self._send_json({"ok": False, "error": "Invalid note ID"}, 400)
+                return
             item = self.ctrl.update_note(
                 note_id, body.get("title"), body.get("body"), body.get("pinned")
             )
             self._send_json({"ok": bool(item), "note": item}, 200 if item else 404)
             return
         if path.startswith("/api/alarms/"):
-            alarm_id = int(path.rsplit("/", 1)[1])
+            alarm_id = self._parse_int_tail(path)
+            if alarm_id is None:
+                self._send_json({"ok": False, "error": "Invalid alarm ID"}, 400)
+                return
             item = self.ctrl.toggle_alarm(alarm_id, bool(body.get("enabled", True)))
             self._send_json({"ok": bool(item), "alarm": item}, 200 if item else 404)
             return
@@ -642,19 +771,35 @@ class MuseDroidHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         path = urlparse(self.path).path
         if path.startswith("/api/notes/"):
-            ok = self.ctrl.delete_note(int(path.rsplit("/", 1)[1]))
+            nid = self._parse_int_tail(path)
+            if nid is None:
+                self._send_json({"ok": False, "error": "Invalid note ID"}, 400)
+                return
+            ok = self.ctrl.delete_note(nid)
             self._send_json({"ok": ok}, 200 if ok else 404)
             return
         if path.startswith("/api/bookmarks/"):
-            ok = self.ctrl.delete_bookmark(int(path.rsplit("/", 1)[1]))
+            bid = self._parse_int_tail(path)
+            if bid is None:
+                self._send_json({"ok": False, "error": "Invalid bookmark ID"}, 400)
+                return
+            ok = self.ctrl.delete_bookmark(bid)
             self._send_json({"ok": ok}, 200 if ok else 404)
             return
         if path.startswith("/api/media/"):
-            ok = self.ctrl.delete_media(int(path.rsplit("/", 1)[1]))
+            mid = self._parse_int_tail(path)
+            if mid is None:
+                self._send_json({"ok": False, "error": "Invalid media ID"}, 400)
+                return
+            ok = self.ctrl.delete_media(mid)
             self._send_json({"ok": ok}, 200 if ok else 404)
             return
         if path.startswith("/api/alarms/"):
-            ok = self.ctrl.delete_alarm(int(path.rsplit("/", 1)[1]))
+            aid = self._parse_int_tail(path)
+            if aid is None:
+                self._send_json({"ok": False, "error": "Invalid alarm ID"}, 400)
+                return
+            ok = self.ctrl.delete_alarm(aid)
             self._send_json({"ok": ok}, 200 if ok else 404)
             return
         if path.startswith("/api/apps/"):

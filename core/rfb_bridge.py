@@ -24,7 +24,6 @@ def encode_rgbx_to_png(width: int, height: int, rgbx: bytes | bytearray) -> byte
     if len(rgbx) < expected:
         raise ValueError(f"Buffer too small: got {len(rgbx)}, expected {expected}")
 
-    # Fast C-speed slice conversion from 4-byte RGBX to 3-byte RGB
     mv = memoryview(rgbx)[:expected]
     rgb = bytearray(width * height * 3)
     rgb[0::3] = mv[0::4]
@@ -78,7 +77,7 @@ KEYSYM_MAP = {
     "End": 0xFF57,
     "Delete": 0xFFFF,
     "F1": 0xFFBE,  # Menu
-    "F2": 0xFFBF,
+    "F2": 0xFFBF,  # Recents / Switch
     "F3": 0xFFC0,
     "F4": 0xFFC1,
     "Shift": 0xFFE1,
@@ -131,6 +130,7 @@ class RFBClient:
         self._listeners: List[FrameRectCallback] = []
         self._listeners_lock = threading.Lock()
         self._paused = False
+        self._idle_throttle = False  # Slow polling when 0 browser viewers connected
 
     def add_listener(self, cb: FrameRectCallback) -> None:
         with self._listeners_lock:
@@ -145,103 +145,109 @@ class RFBClient:
     def set_paused(self, paused: bool) -> None:
         self._paused = paused
 
+    def set_idle_throttle(self, throttled: bool) -> None:
+        self._idle_throttle = throttled
+
     def connect(self, timeout: float = 4.0) -> None:
         self.disconnect()
         sock = socket.create_connection((self.host, self.port), timeout=timeout)
         sock.settimeout(timeout)
 
-        # 1. ProtocolVersion handshake
-        server_ver = _recv_exact(sock, 12)
-        if not server_ver.startswith(b"RFB "):
-            sock.close()
-            raise RuntimeError(f"Invalid RFB banner: {server_ver!r}")
-        minor = int(server_ver[8:11].decode("ascii", errors="ignore") or "8")
-        if minor >= 8:
-            sock.sendall(b"RFB 003.008\n")
-            proto_minor = 8
-        elif minor >= 7:
-            sock.sendall(b"RFB 003.007\n")
-            proto_minor = 7
-        else:
-            sock.sendall(b"RFB 003.003\n")
-            proto_minor = 3
+        try:
+            # 1. ProtocolVersion handshake
+            server_ver = _recv_exact(sock, 12)
+            if not server_ver.startswith(b"RFB "):
+                raise RuntimeError(f"Invalid RFB banner: {server_ver!r}")
+            minor = int(server_ver[8:11].decode("ascii", errors="ignore") or "8")
+            if minor >= 8:
+                sock.sendall(b"RFB 003.008\n")
+                proto_minor = 8
+            elif minor >= 7:
+                sock.sendall(b"RFB 003.007\n")
+                proto_minor = 7
+            else:
+                sock.sendall(b"RFB 003.003\n")
+                proto_minor = 3
 
-        # 2. Security negotiation (None auth for localhost QEMU)
-        if proto_minor >= 7:
-            num_types = _recv_exact(sock, 1)[0]
-            if num_types == 0:
-                reason_len = struct.unpack(">I", _recv_exact(sock, 4))[0]
-                reason = _recv_exact(sock, reason_len).decode("utf-8", errors="replace")
-                sock.close()
-                raise RuntimeError(f"RFB server rejected connection: {reason}")
-            sec_types = list(_recv_exact(sock, num_types))
-            if 1 not in sec_types:
-                sock.close()
-                raise RuntimeError(f"RFB server requires unsupported auth types: {sec_types}")
+            # 2. Security negotiation (None auth for localhost QEMU)
+            if proto_minor >= 7:
+                num_types = _recv_exact(sock, 1)[0]
+                if num_types == 0:
+                    reason_len = struct.unpack(">I", _recv_exact(sock, 4))[0]
+                    reason = _recv_exact(sock, reason_len).decode("utf-8", errors="replace")
+                    raise RuntimeError(f"RFB server rejected connection: {reason}")
+                sec_types = list(_recv_exact(sock, num_types))
+                if 1 not in sec_types:
+                    raise RuntimeError(f"RFB server requires unsupported auth types: {sec_types}")
+                sock.sendall(b"\x01")
+                if proto_minor >= 8:
+                    sec_result = struct.unpack(">I", _recv_exact(sock, 4))[0]
+                    if sec_result != 0:
+                        raise RuntimeError(f"RFB security handshake failed: {sec_result}")
+            else:
+                sec_type = struct.unpack(">I", _recv_exact(sock, 4))[0]
+                if sec_type != 1:
+                    raise RuntimeError(f"RFB 3.3 requires unsupported auth type: {sec_type}")
+
+            # 3. ClientInit (shared=1)
             sock.sendall(b"\x01")
-            if proto_minor >= 8:
-                sec_result = struct.unpack(">I", _recv_exact(sock, 4))[0]
-                if sec_result != 0:
-                    sock.close()
-                    raise RuntimeError(f"RFB security handshake failed: {sec_result}")
-        else:
-            sec_type = struct.unpack(">I", _recv_exact(sock, 4))[0]
-            if sec_type != 1:
+
+            # 4. ServerInit
+            init_hdr = _recv_exact(sock, 24)
+            fb_w, fb_h = struct.unpack(">HH", init_hdr[:4])
+            name_len = struct.unpack(">I", init_hdr[20:24])[0]
+            name_bytes = _recv_exact(sock, min(name_len, 4096)) if name_len > 0 else b""
+
+            # 5. SetPixelFormat: 32bpp, depth 24, little-endian, true-color, RGBX (R=0,G=8,B=16)
+            pixfmt = struct.pack(
+                ">BBBBHHHBBBBBB",
+                32,
+                24,
+                0,
+                1,
+                255, 255, 255,
+                0, 8, 16,
+                0, 0, 0,
+            )
+            sock.sendall(b"\x00\x00\x00\x00" + pixfmt)
+
+            # 6. SetEncodings: Zlib, CopyRect, Raw, DesktopSize
+            encodings = [
+                self.ENCODING_ZLIB,
+                self.ENCODING_COPYRECT,
+                self.ENCODING_RAW,
+                self.ENCODING_DESKTOP_SIZE,
+            ]
+            enc_msg = struct.pack(">BBH", 2, 0, len(encodings)) + b"".join(
+                struct.pack(">i", e) for e in encodings
+            )
+            sock.sendall(enc_msg)
+        except Exception:
+            try:
                 sock.close()
-                raise RuntimeError(f"RFB 3.3 requires unsupported auth type: {sec_type}")
+            except OSError:
+                pass
+            raise
 
-        # 3. ClientInit (shared=1)
-        sock.sendall(b"\x01")
-
-        # 4. ServerInit
-        init_hdr = _recv_exact(sock, 24)
-        fb_w, fb_h = struct.unpack(">HH", init_hdr[:4])
-        name_len = struct.unpack(">I", init_hdr[20:24])[0]
-        name_bytes = _recv_exact(sock, name_len) if name_len > 0 else b""
-
-        self.width = fb_w
-        self.height = fb_h
-        self.desktop_name = name_bytes.decode("utf-8", errors="replace")
         with self._fb_lock:
+            self.width = fb_w
+            self.height = fb_h
+            self.desktop_name = name_bytes.decode("utf-8", errors="replace")
             self._framebuffer = bytearray(fb_w * fb_h * 4)
         self._zlib_decomp = zlib.decompressobj()
-
-        # 5. SetPixelFormat: 32bpp, depth 24, little-endian, true-color, RGBX (R=0,G=8,B=16)
-        pixfmt = struct.pack(
-            ">BBBBHHHBBBBBB",
-            32,  # bits-per-pixel
-            24,  # depth
-            0,   # big-endian-flag = 0 (little-endian)
-            1,   # true-colour-flag = 1
-            255, 255, 255,  # red/green/blue max
-            0, 8, 16,       # red/green/blue shifts -> [R, G, B, 0]
-            0, 0, 0,        # padding
-        )
-        sock.sendall(b"\x00\x00\x00\x00" + pixfmt)
-
-        # 6. SetEncodings: Zlib, CopyRect, Raw, DesktopSize
-        encodings = [
-            self.ENCODING_ZLIB,
-            self.ENCODING_COPYRECT,
-            self.ENCODING_RAW,
-            self.ENCODING_DESKTOP_SIZE,
-        ]
-        enc_msg = struct.pack(">BBH", 2, 0, len(encodings)) + b"".join(
-            struct.pack(">i", e) for e in encodings
-        )
-        sock.sendall(enc_msg)
-
-        sock.settimeout(2.5)
+        sock.settimeout(1.5)
         self._sock = sock
         self.connected = True
+        self._paused = False
         self.last_error = ""
 
     def start_loop(self) -> None:
         self._stop_event.clear()
         if self._thread and self._thread.is_alive():
             return
+        sock = self._sock
         self._thread = threading.Thread(
-            target=self._run_loop, name="musedroid-rfb", daemon=True
+            target=self._run_loop, args=(sock,), name="musedroid-rfb", daemon=True
         )
         self._thread.start()
 
@@ -252,19 +258,28 @@ class RFBClient:
         self.connected = False
         if sock:
             try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 sock.close()
             except OSError:
                 pass
+        t = self._thread
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+        self._thread = None
 
-    def request_update(self, incremental: bool = True) -> None:
-        if not self.connected or not self._sock or self.width <= 0 or self.height <= 0:
+    def request_update(self, incremental: bool = True, sock: Optional[socket.socket] = None) -> None:
+        target = sock or self._sock
+        if not self.connected or not target or self.width <= 0 or self.height <= 0:
             return
         msg = struct.pack(
             ">BBHHHH", 3, 1 if incremental else 0, 0, 0, self.width, self.height
         )
         with self._send_lock:
-            if self._sock:
-                self._sock.sendall(msg)
+            if self._sock is target:
+                target.sendall(msg)
 
     def send_pointer(self, x: int, y: int, button_mask: int) -> bool:
         if not self.connected or not self._sock:
@@ -329,54 +344,63 @@ class RFBClient:
                 return None
             return encode_rgbx_to_png(self.width, self.height, self._framebuffer)
 
-    def _run_loop(self) -> None:
+    def _run_loop(self, sock: Optional[socket.socket]) -> None:
         incremental = False
-        while not self._stop_event.is_set() and self.connected and self._sock:
+        while not self._stop_event.is_set() and self.connected and self._sock is sock and sock is not None:
             if self._paused:
-                time.sleep(0.25)
+                self._stop_event.wait(0.25)
                 continue
             try:
-                self.request_update(incremental=incremental)
+                self.request_update(incremental=incremental, sock=sock)
                 incremental = True
-                self._read_one_message()
-                time.sleep(max(0.02, 1.0 / self.fps))
+                # Drain server messages until we receive a FramebufferUpdate (type 0)
+                while not self._stop_event.is_set() and self._sock is sock:
+                    msg_type = self._read_one_message(sock)
+                    if msg_type == 0:
+                        break
+                # Save CPU when 0 browser viewers are attached (still keep 1fps fresh for CLI screenshots)
+                interval = 1.0 if self._idle_throttle else max(0.02, 1.0 / self.fps)
+                self._stop_event.wait(interval)
             except socket.timeout:
                 continue
             except Exception as exc:
-                self.last_error = str(exc)
-                self.connected = False
+                if self._sock is sock:
+                    self.last_error = str(exc)
+                    self.connected = False
                 break
 
-    def _read_one_message(self) -> None:
-        assert self._sock is not None
-        msg_type = _recv_exact(self._sock, 1)[0]
+    def _read_one_message(self, sock: socket.socket) -> int:
+        msg_type = _recv_exact(sock, 1)[0]
         if msg_type == 0:
-            # FramebufferUpdate
-            _padding = _recv_exact(self._sock, 1)
-            num_rects = struct.unpack(">H", _recv_exact(self._sock, 2))[0]
+            _padding = _recv_exact(sock, 1)
+            num_rects = struct.unpack(">H", _recv_exact(sock, 2))[0]
             dirty_rects: List[Tuple[int, int, int, int, bytes]] = []
             for _ in range(num_rects):
-                rx, ry, rw, rh, enc = struct.unpack(">HHHHi", _recv_exact(self._sock, 12))
+                rx, ry, rw, rh, enc = struct.unpack(">HHHHi", _recv_exact(sock, 12))
                 if enc == self.ENCODING_DESKTOP_SIZE:
-                    with self._fb_lock:
-                        self.width = rw
-                        self.height = rh
-                        self._framebuffer = bytearray(rw * rh * 4)
+                    if rw > 0 and rh > 0:
+                        with self._fb_lock:
+                            self.width = rw
+                            self.height = rh
+                            self._framebuffer = bytearray(rw * rh * 4)
                     continue
                 elif enc == self.ENCODING_RAW:
-                    raw = _recv_exact(self._sock, rw * rh * 4)
-                    self._blit_rect(rx, ry, rw, rh, raw)
-                    dirty_rects.append((rx, ry, rw, rh, raw))
+                    raw = _recv_exact(sock, rw * rh * 4)
+                    if rw > 0 and rh > 0:
+                        self._blit_rect(rx, ry, rw, rh, raw)
+                        dirty_rects.append((rx, ry, rw, rh, raw))
                 elif enc == self.ENCODING_ZLIB:
-                    zlen = struct.unpack(">I", _recv_exact(self._sock, 4))[0]
-                    zdata = _recv_exact(self._sock, zlen)
+                    zlen = struct.unpack(">I", _recv_exact(sock, 4))[0]
+                    zdata = _recv_exact(sock, zlen)
                     raw = self._zlib_decomp.decompress(zdata)
-                    self._blit_rect(rx, ry, rw, rh, raw)
-                    dirty_rects.append((rx, ry, rw, rh, raw))
+                    if rw > 0 and rh > 0:
+                        self._blit_rect(rx, ry, rw, rh, raw)
+                        dirty_rects.append((rx, ry, rw, rh, raw))
                 elif enc == self.ENCODING_COPYRECT:
-                    sx, sy = struct.unpack(">HH", _recv_exact(self._sock, 4))
-                    raw = self._copy_rect(sx, sy, rx, ry, rw, rh)
-                    dirty_rects.append((rx, ry, rw, rh, raw))
+                    sx, sy = struct.unpack(">HH", _recv_exact(sock, 4))
+                    if rw > 0 and rh > 0:
+                        raw = self._copy_rect(sx, sy, rx, ry, rw, rh)
+                        dirty_rects.append((rx, ry, rw, rh, raw))
                 else:
                     raise RuntimeError(f"Unsupported RFB encoding received: {enc}")
 
@@ -385,29 +409,27 @@ class RFBClient:
                 self.last_frame_ts = time.time()
                 self._notify_listeners(dirty_rects)
         elif msg_type == 1:
-            # SetColourMapEntries
-            _pad, _first, ncolors = struct.unpack(">BHH", _recv_exact(self._sock, 5))
-            _recv_exact(self._sock, ncolors * 6)
+            _pad, _first, ncolors = struct.unpack(">BHH", _recv_exact(sock, 5))
+            _recv_exact(sock, ncolors * 6)
         elif msg_type == 2:
-            # Bell
             pass
         elif msg_type == 3:
-            # ServerCutText
-            _pad = _recv_exact(self._sock, 3)
-            length = struct.unpack(">I", _recv_exact(self._sock, 4))[0]
+            _pad = _recv_exact(sock, 3)
+            length = struct.unpack(">I", _recv_exact(sock, 4))[0]
             if length > 0:
-                _recv_exact(self._sock, length)
+                _recv_exact(sock, length)
         else:
             raise RuntimeError(f"Unknown RFB server message type: {msg_type}")
+        return msg_type
 
     def _blit_rect(self, rx: int, ry: int, rw: int, rh: int, raw: bytes) -> None:
         with self._fb_lock:
             fb_stride = self.width * 4
             rect_stride = rw * 4
-            if rx == 0 and rw == self.width and ry + rh <= self.height:
+            if rx == 0 and rw == self.width and ry + rh <= self.height and len(raw) >= rh * fb_stride:
                 start = ry * fb_stride
-                end = start + len(raw)
-                self._framebuffer[start:end] = raw
+                end = start + rh * fb_stride
+                self._framebuffer[start:end] = raw[: rh * fb_stride]
                 return
             mv = memoryview(raw)
             for row in range(rh):
@@ -416,7 +438,7 @@ class RFBClient:
                     break
                 dst_off = dst_y * fb_stride + rx * 4
                 src_off = row * rect_stride
-                copy_bytes = min(rect_stride, fb_stride - rx * 4)
+                copy_bytes = min(rect_stride, fb_stride - rx * 4, len(raw) - src_off)
                 if copy_bytes > 0:
                     self._framebuffer[dst_off : dst_off + copy_bytes] = mv[
                         src_off : src_off + copy_bytes
@@ -432,9 +454,11 @@ class RFBClient:
                     break
                 src_off = (sy + row) * fb_stride + sx * 4
                 dst_off = row * rect_stride
-                extracted[dst_off : dst_off + rect_stride] = self._framebuffer[
-                    src_off : src_off + rect_stride
-                ]
+                copy_bytes = min(rect_stride, fb_stride - sx * 4)
+                if copy_bytes > 0:
+                    extracted[dst_off : dst_off + copy_bytes] = self._framebuffer[
+                        src_off : src_off + copy_bytes
+                    ]
             self._blit_rect(dx, dy, rw, rh, bytes(extracted))
             return bytes(extracted)
 

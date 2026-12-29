@@ -438,13 +438,18 @@ class PhoneStorage:
             ).fetchone()
             return dict(row)
 
-    def remove_app(self, pkg_id: str) -> bool:
+    def remove_app(self, pkg_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
-            cur = self._conn.execute(
+            row = self._conn.execute(
+                "SELECT * FROM installed_apps WHERE pkg_id = ?", (pkg_id,)
+            ).fetchone()
+            if not row:
+                return None
+            self._conn.execute(
                 "DELETE FROM installed_apps WHERE pkg_id = ?", (pkg_id,)
             )
             self._conn.commit()
-            return cur.rowcount > 0
+            return dict(row)
 
     # -- Bounded activity log --
     def log_activity(self, actor: str, action: str, detail: Any = "") -> None:
@@ -477,11 +482,27 @@ class PhoneStorage:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def _db_total_bytes(self) -> int:
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(self.db_path) + suffix)
+            if p.exists():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+        return total
+
     def compact(self) -> Dict[str, int]:
-        before = self.db_path.stat().st_size if self.db_path.exists() else 0
+        before = self._db_total_bytes()
         with self._lock:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._conn.execute("PRAGMA incremental_vacuum")
             self._conn.execute("VACUUM")
-        after = self.db_path.stat().st_size if self.db_path.exists() else 0
-        return {"before_bytes": before, "after_bytes": after}
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        after = self._db_total_bytes()
+        return {
+            "before_bytes": before,
+            "after_bytes": after,
+            "saved_bytes": max(0, before - after),
+        }

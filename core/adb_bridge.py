@@ -106,25 +106,34 @@ class ADBBridge:
         )
 
     def input_text(self, text: str) -> Tuple[bool, str]:
-        # Escape spaces and shell metacharacters for `adb shell input text`
-        escaped = (
-            text.replace("\\", "\\\\")
-            .replace(" ", "%s")
-            .replace("&", "\\&")
-            .replace(";", "\\;")
-            .replace("|", "\\|")
-            .replace("'", "\\'")
-            .replace('"', '\\"')
-            .replace("(", "\\(")
-            .replace(")", "\\)")
-        )
+        # Escape spaces and ALL POSIX sh metacharacters safely for `adb shell input text`
+        out_chars: List[str] = []
+        meta = set("\\&;|'\"()$`!*?<>[]{}~#")
+        for ch in text:
+            if ch == " ":
+                out_chars.append("%s")
+            elif ch in ("\n", "\r", "\t"):
+                continue
+            elif ch in meta:
+                out_chars.append("\\" + ch)
+            else:
+                out_chars.append(ch)
+        escaped = "".join(out_chars)
+        if not escaped:
+            return True, "empty"
         return self.shell(f"input text {escaped}")
 
     def keyevent(self, key: str | int) -> Tuple[bool, str]:
         if isinstance(key, str):
-            code = KEYEVENT_ALIASES.get(key.lower(), key)
+            raw = key.strip()
+            code = KEYEVENT_ALIASES.get(raw.lower(), raw)
+            # Only allow integer keycodes or KEYCODE_* identifiers to prevent shell injection
+            s_code = str(code)
+            if not (s_code.isdigit() or s_code.upper().startswith("KEYCODE_")):
+                return False, f"Unsupported Android keyevent: {key}"
+            code = s_code.upper() if not s_code.isdigit() else s_code
         else:
-            code = key
+            code = int(key)
         return self.shell(f"input keyevent {code}")
 
     def screencap_png(self) -> Optional[bytes]:

@@ -10,12 +10,27 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .adb_bridge import ADBBridge
 from .config import CompressionProfile, MuseDroidConfig
+from .demo_rfb import DemoAndroidRFBServer
 from .probe import HostCapabilities, get_process_rss_mb, probe_host
 from .rfb_bridge import RFBClient, key_name_to_keysym
+
+
+def _find_free_local_port(preferred: int) -> int:
+    """Return preferred localhost TCP port if available, otherwise pick an ephemeral free port."""
+    for candidate in (preferred, 0):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", candidate))
+            return int(s.getsockname()[1])
+        except OSError:
+            continue
+        finally:
+            s.close()
+    return preferred
 
 
 class QMPClient:
@@ -34,10 +49,7 @@ class QMPClient:
             sock.settimeout(timeout)
             f = sock.makefile("rwb", buffering=0)
 
-            # Greeting line
             _greeting = f.readline()
-
-            # Negotiate capabilities
             f.write(b'{"execute":"qmp_capabilities"}\n')
             _cap_reply = f.readline()
 
@@ -46,7 +58,6 @@ class QMPClient:
                 payload["arguments"] = arguments
             f.write((json.dumps(payload) + "\n").encode("utf-8"))
 
-            # Read until we get a return or error message (skip async events)
             deadline = time.time() + timeout
             while time.time() < deadline:
                 line = f.readline()
@@ -73,8 +84,13 @@ class AndroidMicroEngine:
 
     REDROID_CONTAINER_NAME = "musedroid-redroid"
 
-    def __init__(self, config: MuseDroidConfig) -> None:
+    def __init__(
+        self,
+        config: MuseDroidConfig,
+        on_state_change: Optional[Callable[[str], None]] = None,
+    ) -> None:
         self.config = config
+        self.on_state_change = on_state_change
         self.caps: HostCapabilities = probe_host(config.home_dir)
         self.qmp = QMPClient("127.0.0.1", config.qmp_port)
         self.adb = ADBBridge(
@@ -86,6 +102,7 @@ class AndroidMicroEngine:
 
         self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen] = None
+        self._demo_rfb: Optional[DemoAndroidRFBServer] = None
         self.state: str = "stopped"  # stopped | starting | running | frozen | error
         self.active_backend: str = ""
         self.last_error: str = ""
@@ -93,54 +110,89 @@ class AndroidMicroEngine:
         self.last_activity_at: float = time.time()
         self.freeze_count: int = 0
         self.active_viewers: int = 0
+        self._active_vnc_port: int = config.vnc_port
+        self._active_qmp_port: int = config.qmp_port
+        self._active_adb_port: int = config.adb_port
 
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
 
-    # -- Watchdog for idle auto-freeze --
-    def start_watchdog(self) -> None:
+    def _emit_change(self, reason: str) -> None:
+        if self.on_state_change:
+            try:
+                self.on_state_change(reason)
+            except Exception:
+                pass
+
+    def set_active_viewers(self, count: int) -> None:
+        self.active_viewers = max(0, int(count))
+        # Cut RFB polling rate when nobody is watching to save CPU in 2-vCPU cloud VMs
+        self.rfb.set_idle_throttle(self.active_viewers == 0)
+
+    def get_qemu_log_tail(self, max_bytes: int = 4096) -> str:
+        log_file = self.config.runtime_dir / "qemu.log"
+        if not log_file.exists():
+            return ""
+        try:
+            data = log_file.read_bytes()
+            return data[-max_bytes:].decode("utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+
+    # -- Watchdog for idle auto-freeze & crash reaping --
+    def start_watchdog(self, poll_sec: float = 5.0) -> None:
         if self._watchdog_thread and self._watchdog_thread.is_alive():
             return
         self._watchdog_stop.clear()
         self._watchdog_thread = threading.Thread(
-            target=self._watchdog_loop, name="musedroid-watchdog", daemon=True
+            target=self._watchdog_loop,
+            args=(poll_sec,),
+            name="musedroid-watchdog",
+            daemon=True,
         )
         self._watchdog_thread.start()
 
     def stop_watchdog(self) -> None:
         self._watchdog_stop.set()
 
-    def _watchdog_loop(self) -> None:
-        while not self._watchdog_stop.wait(5.0):
+    def _watchdog_loop(self, poll_sec: float = 5.0) -> None:
+        while not self._watchdog_stop.wait(poll_sec):
+            changed_reason = ""
             with self._lock:
-                # Reap crashed child process if any
                 if self._proc is not None and self._proc.poll() is not None:
                     rc = self._proc.returncode
                     self._proc = None
                     if self.state in ("running", "starting", "frozen"):
                         self.state = "stopped" if rc == 0 else "error"
                         if rc != 0:
-                            self.last_error = f"QEMU exited with code {rc}"
+                            tail = self.get_qemu_log_tail(400)
+                            self.last_error = f"QEMU exited ({rc})" + (f": {tail}" if tail else "")
                         self.rfb.disconnect()
-                    continue
-
-                if self.state == "running":
+                        changed_reason = "engine_exit"
+                elif self.state == "running":
                     idle_limit = self.config.profile.idle_freeze_sec
                     idle_elapsed = time.time() - self.last_activity_at
                     if idle_limit > 0 and idle_elapsed >= idle_limit:
-                        self.freeze(reason="idle-auto-freeze")
+                        res = self.freeze(reason="idle-auto-freeze")
+                        if res.get("ok"):
+                            changed_reason = "engine_auto_freeze"
+            if changed_reason:
+                self._emit_change(changed_reason)
 
     def touch_activity(self, auto_wake: bool = True) -> None:
+        woke = False
         with self._lock:
             self.last_activity_at = time.time()
             if auto_wake and self.state == "frozen":
-                self.wake()
+                res = self.wake()
+                woke = bool(res.get("ok"))
+        if woke:
+            self._emit_change("engine_auto_wake")
 
     def refresh_capabilities(self) -> HostCapabilities:
         self.caps = probe_host(self.config.home_dir)
         return self.caps
 
-    # -- Backend selection --
     def resolve_backend(self, override: Optional[str] = None) -> str:
         choice = override or self.config.preferred_backend or "auto"
         if choice != "auto":
@@ -204,7 +256,7 @@ class AndroidMicroEngine:
         if not base.exists():
             return (
                 False,
-                f"未找到安卓基础镜像: {base}。请运行 scripts/build_micro_image.sh 生成压缩镜像，或放入 android-base.qcow2。",
+                f"未找到安卓基础镜像: {base}。请运行 bash scripts/build_micro_image.sh 生成压缩镜像，或使用「模拟真安卓流 (demo-rfb)」先行体验。",
             )
         if overlay.exists():
             return True, str(overlay)
@@ -213,7 +265,6 @@ class AndroidMicroEngine:
         if not qemu_img:
             return False, "缺少 qemu-img，无法创建稀疏写时复制 (CoW) 增量盘。"
 
-        # Detect base image format (qcow2 vs raw)
         base_fmt = "qcow2" if base.suffix.lower() == ".qcow2" else "raw"
         cmd = [
             qemu_img,
@@ -245,7 +296,7 @@ class AndroidMicroEngine:
             return self.ensure_overlay_image()
 
     def compact_images(self) -> Dict[str, Any]:
-        """Recompress overlay.qcow2 using zstd to reclaim deleted guest blocks."""
+        """Recompress overlay.qcow2 using zstd (with zlib fallback) to reclaim deleted blocks."""
         with self._lock:
             if self.state in ("running", "starting", "frozen"):
                 return {"ok": False, "error": "请先停止真安卓引擎后再执行磁盘压缩。"}
@@ -259,27 +310,39 @@ class AndroidMicroEngine:
             before_bytes = overlay.stat().st_size
             tmp_out = overlay.with_suffix(".compact.qcow2")
             profile = self.config.profile
-            cmd = [
-                qemu_img,
-                "convert",
-                "-c",
-                "-O",
-                "qcow2",
-                "-o",
+            # Try preferred compression (zstd), gracefully fallback to zlib on older qemu-img
+            attempts = [
                 f"compression_type={profile.compression_type},cluster_size={profile.qcow2_cluster_kb}K",
-                "-B",
-                str(self.config.default_base_image),
-                str(overlay),
-                str(tmp_out),
+                f"cluster_size={profile.qcow2_cluster_kb}K",
             ]
-            proc = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180.0, check=False
-            )
-            if proc.returncode != 0:
+            last_err = ""
+            ok_conv = False
+            for opts in attempts:
+                cmd = [
+                    qemu_img,
+                    "convert",
+                    "-c",
+                    "-O",
+                    "qcow2",
+                    "-o",
+                    opts,
+                    "-B",
+                    str(self.config.default_base_image),
+                    str(overlay),
+                    str(tmp_out),
+                ]
+                proc = subprocess.run(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180.0, check=False
+                )
+                if proc.returncode == 0:
+                    ok_conv = True
+                    break
+                last_err = proc.stderr.decode("utf-8", errors="replace").strip()
                 if tmp_out.exists():
                     tmp_out.unlink()
-                err = proc.stderr.decode("utf-8", errors="replace").strip()
-                return {"ok": False, "error": f"qemu-img 压缩失败: {err}"}
+
+            if not ok_conv:
+                return {"ok": False, "error": f"qemu-img 压缩失败: {last_err}"}
 
             os.replace(tmp_out, overlay)
             after_bytes = overlay.stat().st_size
@@ -292,11 +355,19 @@ class AndroidMicroEngine:
 
     # -- QEMU command builder (ultra-minimal RAM & zero-privilege container safe) --
     def build_qemu_command(
-        self, backend: str, profile: Optional[CompressionProfile] = None
+        self,
+        backend: str,
+        profile: Optional[CompressionProfile] = None,
+        vnc_port: Optional[int] = None,
+        qmp_port: Optional[int] = None,
+        adb_port: Optional[int] = None,
     ) -> List[str]:
         prof = profile or self.config.profile
         qemu_bin = self.caps.qemu_binary or "qemu-system-x86_64"
         is_arm = "aarch64" in qemu_bin
+        v_port = vnc_port or self._active_vnc_port
+        q_port = qmp_port or self._active_qmp_port
+        a_port = adb_port or self._active_adb_port
 
         cmd: List[str] = [qemu_bin, "-name", "MuseDroid-MicroAndroid"]
 
@@ -304,7 +375,6 @@ class AndroidMicroEngine:
             cmd.extend(["-enable-kvm", "-cpu", "host"])
         else:
             # Pure userspace TCG — works inside Meta Muse unprivileged systemd-nspawn!
-            # tb-size=32 caps TCG JIT translation cache at 32MB to save host RAM.
             cmd.extend(["-accel", "tcg,thread=multi,tb-size=32"])
             if not is_arm:
                 cmd.extend(["-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2"])
@@ -322,38 +392,45 @@ class AndroidMicroEngine:
                 f"{prof.ram_mb}M",
                 "-smp",
                 f"{prof.cpus},cores={prof.cpus}",
-                # VirtIO memory ballooning for idle RAM reclaim
                 "-device",
                 "virtio-balloon-pci,id=balloon0",
-                # Compressed CoW disk with TRIM/discard & zero-block hole punching
                 "-drive",
                 (
                     f"file={self.config.overlay_image},format=qcow2,if=virtio,"
                     "cache=writeback,discard=unmap,detect-zeroes=unmap"
                 ),
-                # Headless display -> localhost VNC only (zero SDL/GTK/X11 host RAM)
                 "-display",
                 "none",
                 "-vga",
-                "std",
-                "-vnc",
-                f"127.0.0.1:{max(0, self.config.vnc_port - 5900)}",
-                # QMP JSON control socket for freeze/wake/balloon/snapshots
-                "-qmp",
-                f"tcp:127.0.0.1:{self.config.qmp_port},server=on,wait=off",
-                # Userspace SLIRP networking (zero CAP_NET_ADMIN required!)
-                "-netdev",
-                f"user,id=net0,hostfwd=tcp:127.0.0.1:{self.config.adb_port}-:5555",
-                "-device",
-                "virtio-net-pci,netdev=net0",
-                # Absolute pointer device so web clicks align 1:1 with Android screen
-                "-usb",
-                "-device",
-                "usb-tablet",
-                "-no-reboot",
+                "std" if not is_arm else "none",
             ]
         )
 
+        if is_arm:
+            cmd.extend(["-device", "virtio-gpu-pci"])
+
+        # QEMU -vnc display index must be >= 0 (port = 5900 + N). For ports <5900 use explicit port syntax.
+        vnc_spec = f"127.0.0.1:{v_port - 5900}" if v_port >= 5900 else f"127.0.0.1:{v_port},to=0"
+        cmd.extend(
+            [
+                "-vnc",
+                vnc_spec,
+                "-qmp",
+                f"tcp:127.0.0.1:{q_port},server=on,wait=off",
+                "-netdev",
+                f"user,id=net0,hostfwd=tcp:127.0.0.1:{a_port}-:5555",
+                "-device",
+                "virtio-net-pci,netdev=net0",
+            ]
+        )
+
+        # Absolute pointer device: ARM virt needs explicit xHCI controller before usb-tablet!
+        if is_arm:
+            cmd.extend(["-device", "qemu-xhci", "-device", "usb-tablet"])
+        else:
+            cmd.extend(["-usb", "-device", "usb-tablet"])
+
+        cmd.append("-no-reboot")
         if not prof.audio:
             cmd.extend(["-audiodev", "none,id=snd0"])
 
@@ -379,7 +456,7 @@ class AndroidMicroEngine:
             "-v",
             f"{data_vol}:/data",
             "-p",
-            f"127.0.0.1:{self.config.adb_port}:5555",
+            f"127.0.0.1:{self._active_adb_port}:5555",
             "redroid/redroid:11.0.0-latest",
             f"androidboot.redroid_width={prof.width}",
             f"androidboot.redroid_height={prof.height}",
@@ -401,10 +478,13 @@ class AndroidMicroEngine:
             backend = self.resolve_backend(backend_override)
             self.last_error = ""
 
+            if backend == "demo-rfb":
+                return self._start_demo_rfb()
+
             if backend == "virtual-desktop":
                 return {
                     "ok": False,
-                    "error": "当前环境未检测到 QEMU/Docker/ADB，仅可运行极轻虚拟手机模式；请运行 install.sh 安装 qemu-system 或配置远程 ADB。",
+                    "error": "当前环境未检测到 QEMU/Docker/ADB；可点击「模拟真安卓流 (Demo)」体验画面推流，或运行 bash install.sh --with-qemu 安装轻量 QEMU。",
                 }
 
             if backend == "remote-adb":
@@ -418,10 +498,13 @@ class AndroidMicroEngine:
                 self.state = "running"
                 self.started_at = time.time()
                 self.last_activity_at = time.time()
+                self.start_watchdog()
                 return {"ok": True, "state": self.state, "backend": backend, "message": msg}
 
             if backend == "redroid":
                 (self.config.images_dir / "redroid-data").mkdir(parents=True, exist_ok=True)
+                self._active_adb_port = _find_free_local_port(self.config.adb_port)
+                self.adb.target = f"127.0.0.1:{self._active_adb_port}"
                 cmd = self.build_redroid_command()
                 proc = subprocess.run(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30.0, check=False
@@ -436,6 +519,7 @@ class AndroidMicroEngine:
                 self.started_at = time.time()
                 self.last_activity_at = time.time()
                 self.start_watchdog()
+                threading.Thread(target=self._connect_adb_async, daemon=True).start()
                 return {"ok": True, "state": self.state, "backend": backend}
 
             # QEMU (qemu-kvm or qemu-tcg)
@@ -445,16 +529,31 @@ class AndroidMicroEngine:
                 self.last_error = img_msg
                 return {"ok": False, "error": img_msg}
 
-            cmd = self.build_qemu_command(backend)
+            # Allocate non-conflicting localhost ports (prevent cryptic QEMU bind crashes)
+            self._active_vnc_port = _find_free_local_port(self.config.vnc_port)
+            self._active_qmp_port = _find_free_local_port(self.config.qmp_port)
+            self._active_adb_port = _find_free_local_port(self.config.adb_port)
+            self.qmp.port = self._active_qmp_port
+            self.rfb.port = self._active_vnc_port
+            self.adb.target = f"127.0.0.1:{self._active_adb_port}"
+
+            cmd = self.build_qemu_command(
+                backend,
+                vnc_port=self._active_vnc_port,
+                qmp_port=self._active_qmp_port,
+                adb_port=self._active_adb_port,
+            )
             log_file = self.config.runtime_dir / "qemu.log"
             try:
-                log_fp = open(log_file, "ab")
-                self._proc = subprocess.Popen(
-                    cmd,
-                    stdout=log_fp,
-                    stderr=subprocess.STDOUT,
-                    close_fds=True,
-                )
+                # Truncate log on launch & close parent handle immediately (prevents FD leak!)
+                with open(log_file, "wb") as log_fp:
+                    self._proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_fp,
+                        stderr=subprocess.STDOUT,
+                        close_fds=True,
+                    )
             except OSError as exc:
                 self.state = "error"
                 self.last_error = f"QEMU 启动失败: {exc}"
@@ -466,7 +565,6 @@ class AndroidMicroEngine:
             self.last_activity_at = time.time()
             self.start_watchdog()
 
-            # Connect RFB asynchronously once QEMU opens VNC socket
             threading.Thread(
                 target=self._wait_and_attach_rfb, name="musedroid-rfb-attach", daemon=True
             ).start()
@@ -475,26 +573,87 @@ class AndroidMicroEngine:
                 "state": self.state,
                 "backend": backend,
                 "pid": self._proc.pid,
+                "ports": {
+                    "vnc": self._active_vnc_port,
+                    "qmp": self._active_qmp_port,
+                    "adb": self._active_adb_port,
+                },
                 "command": cmd,
             }
 
+    def _start_demo_rfb(self) -> Dict[str, Any]:
+        prof = self.config.profile
+        if self._demo_rfb:
+            self._demo_rfb.stop()
+        self._demo_rfb = DemoAndroidRFBServer(width=prof.width, height=prof.height, port=0)
+        self._demo_rfb.start()
+        self._active_vnc_port = self._demo_rfb.port
+        self.rfb.host = "127.0.0.1"
+        self.rfb.port = self._demo_rfb.port
+        self.rfb.fps = prof.fps
+        self.rfb.connect(timeout=3.0)
+        self.rfb.set_idle_throttle(self.active_viewers == 0)
+        self.rfb.start_loop()
+        self.active_backend = "demo-rfb"
+        self.state = "running"
+        self.started_at = time.time()
+        self.last_activity_at = time.time()
+        self.last_error = ""
+        self.start_watchdog()
+        return {
+            "ok": True,
+            "state": "running",
+            "backend": "demo-rfb",
+            "width": self.rfb.width,
+            "height": self.rfb.height,
+        }
+
+    def _connect_adb_async(self) -> None:
+        if not self.adb.available:
+            return
+        for _ in range(15):
+            if self.state not in ("running", "starting"):
+                return
+            ok, _ = self.adb.connect(self.adb.target)
+            if ok and self.adb.is_connected():
+                return
+            time.sleep(2.0)
+
     def _wait_and_attach_rfb(self) -> None:
         self.rfb.fps = self.config.profile.fps
-        for _ in range(30):
-            if self.state == "stopped":
-                return
+        self.rfb.port = self._active_vnc_port
+        # Up to 60 seconds for slow QEMU-TCG cold start
+        for _ in range(120):
+            with self._lock:
+                if self.state == "stopped":
+                    return
+                if self._proc is not None and self._proc.poll() is not None:
+                    rc = self._proc.returncode
+                    self._proc = None
+                    tail = self.get_qemu_log_tail(400)
+                    self.state = "error"
+                    self.last_error = f"QEMU 启动异常退出 (code={rc})" + (f": {tail}" if tail else "")
+                    break
             try:
                 self.rfb.connect(timeout=1.5)
+                self.rfb.set_idle_throttle(self.active_viewers == 0)
                 self.rfb.start_loop()
                 with self._lock:
                     if self.state == "starting":
                         self.state = "running"
+                self._emit_change("engine_rfb_ready")
+                threading.Thread(target=self._connect_adb_async, daemon=True).start()
                 return
             except Exception:
                 time.sleep(0.5)
+        else:
+            with self._lock:
+                if self.state == "starting":
+                    self.state = "error"
+                    self.last_error = "等待 QEMU VNC 画面超时 (60s)，请查看 /api/engine/logs 排查。"
+        self._emit_change("engine_error")
 
     def attach_external_vnc(self, host: str = "127.0.0.1", port: Optional[int] = None) -> Dict[str, Any]:
-        """Attach RFB streamer to an already running VNC endpoint (e.g. external QEMU or test server)."""
         with self._lock:
             target_port = port or self.config.vnc_port
             self.rfb.host = host
@@ -502,12 +661,14 @@ class AndroidMicroEngine:
             self.rfb.fps = self.config.profile.fps
             try:
                 self.rfb.connect(timeout=3.0)
+                self.rfb.set_idle_throttle(self.active_viewers == 0)
                 self.rfb.start_loop()
                 self.active_backend = "vnc-attached"
                 self.state = "running"
                 self.started_at = time.time()
                 self.last_activity_at = time.time()
                 self.last_error = ""
+                self.start_watchdog()
                 return {
                     "ok": True,
                     "width": self.rfb.width,
@@ -519,15 +680,17 @@ class AndroidMicroEngine:
                 return {"ok": False, "error": str(exc)}
 
     def freeze(self, reason: str = "manual") -> Dict[str, Any]:
-        """Freeze guest CPU (0% usage) & shrink VirtIO RAM balloon without losing Android state."""
+        """Shrink VirtIO RAM balloon WHILE guest kernel is still running, THEN freeze vCPUs (0% CPU)."""
         with self._lock:
             if self.state != "running":
                 return {"ok": False, "error": f"当前状态无法冻结: {self.state}"}
 
             if self.active_backend in ("qemu-kvm", "qemu-tcg"):
-                ok_stop, res_stop = self.qmp.execute("stop")
+                # CRITICAL ORDER: inflate VirtIO balloon BEFORE stopping vCPUs so guest OS releases RAM!
                 balloon_bytes = self.config.profile.balloon_idle_mb * 1024 * 1024
                 self.qmp.execute("balloon", {"value": balloon_bytes})
+                time.sleep(0.15)
+                ok_stop, res_stop = self.qmp.execute("stop")
                 self.rfb.set_paused(True)
                 if ok_stop:
                     self.state = "frozen"
@@ -550,23 +713,22 @@ class AndroidMicroEngine:
                     return {"ok": True, "state": "frozen", "reason": reason}
                 return {"ok": False, "error": proc.stderr.decode("utf-8", errors="replace")}
 
-            # For vnc-attached / remote-adb, pause frame polling to save CPU
             self.rfb.set_paused(True)
             self.state = "frozen"
             self.freeze_count += 1
             return {"ok": True, "state": "frozen", "reason": reason}
 
     def wake(self) -> Dict[str, Any]:
-        """Instantly resume frozen Android engine (<200ms)."""
+        """Resume frozen Android engine (<200ms) and restore full VirtIO RAM target."""
         with self._lock:
             if self.state != "frozen":
                 return {"ok": True, "state": self.state}
 
             self.last_activity_at = time.time()
             if self.active_backend in ("qemu-kvm", "qemu-tcg"):
+                ok_cont, res = self.qmp.execute("cont")
                 full_bytes = self.config.profile.ram_mb * 1024 * 1024
                 self.qmp.execute("balloon", {"value": full_bytes})
-                ok_cont, res = self.qmp.execute("cont")
                 self.rfb.set_paused(False)
                 if ok_cont:
                     self.state = "running"
@@ -592,6 +754,9 @@ class AndroidMicroEngine:
     def stop(self) -> Dict[str, Any]:
         with self._lock:
             self.rfb.disconnect()
+            if self._demo_rfb:
+                self._demo_rfb.stop()
+                self._demo_rfb = None
             if self.active_backend in ("qemu-kvm", "qemu-tcg") and self._proc:
                 self.qmp.execute("quit", timeout=1.5)
                 try:
@@ -650,13 +815,11 @@ class AndroidMicroEngine:
 
     def send_key(self, key: str, down: Optional[bool] = None) -> Dict[str, Any]:
         self.touch_activity(auto_wake=True)
-        # Prefer ADB for Android hardware nav keys when available
         android_nav = {"home", "back", "recent", "power", "volume_up", "volume_down"}
         if key.lower() in android_nav and self.adb.available and self.adb.is_connected():
             ok, msg = self.adb.keyevent(key.lower())
             return {"ok": ok, "via": "adb", "message": msg}
 
-        # Map nav keys to QEMU Android-x86 keyboard shortcuts
         nav_to_rfb = {
             "back": "Escape",
             "home": "Home",
@@ -706,16 +869,18 @@ class AndroidMicroEngine:
     def save_snapshot(self, name: str = "quick") -> Dict[str, Any]:
         if self.active_backend not in ("qemu-kvm", "qemu-tcg"):
             return {"ok": False, "error": "仅 QEMU 引擎支持即时内存快照。"}
+        safe_name = "".join(c for c in name if c.isalnum() or c in "-_")[:32] or "quick"
         ok, res = self.qmp.execute(
-            "human-monitor-command", {"command-line": f"savevm {name}"}, timeout=20.0
+            "human-monitor-command", {"command-line": f"savevm {safe_name}"}, timeout=20.0
         )
         return {"ok": ok, "result": res}
 
     def load_snapshot(self, name: str = "quick") -> Dict[str, Any]:
         if self.active_backend not in ("qemu-kvm", "qemu-tcg"):
             return {"ok": False, "error": "仅 QEMU 引擎支持快照恢复。"}
+        safe_name = "".join(c for c in name if c.isalnum() or c in "-_")[:32] or "quick"
         ok, res = self.qmp.execute(
-            "human-monitor-command", {"command-line": f"loadvm {name}"}, timeout=20.0
+            "human-monitor-command", {"command-line": f"loadvm {safe_name}"}, timeout=20.0
         )
         return {"ok": ok, "result": res}
 
@@ -739,6 +904,7 @@ class AndroidMicroEngine:
                 "idle_sec": idle_sec,
                 "idle_freeze_sec": self.config.profile.idle_freeze_sec,
                 "freeze_count": self.freeze_count,
+                "active_viewers": self.active_viewers,
                 "last_error": self.last_error,
                 "images": self.inspect_images(),
                 "profile": self.config.profile.name,
